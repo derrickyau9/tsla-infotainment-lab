@@ -14,7 +14,7 @@ import sys
 import time
 
 from core import atomic_json, load_json
-from browser import MODES, browser_arguments, media_browser_arguments
+from browser import MODES, browser_arguments, media_browser_arguments, media_server_arguments
 from firmware_fonts import font_environment
 from host_graphics import environment as graphics_environment
 from display_graphics import probe_display, application_environment
@@ -249,15 +249,9 @@ def session(config: dict):
             launch(name, confined(f'/usr/tesla/UI/bin/{executable}',
                                   [ui / 'bin' / executable, '--gw', '127.0.0.102']), state,
                    dict(gui, HOME=str(home), DISPLAY=config['center_display']))
-        launch('media-webapp', [firmware / 'usr/bin/media-webapp-server', '-bind=127.0.0.1',
-                               '-port=9000', '-secondary_port=9007', '-tertiary_port=9009',
-                               '-platform_type=intel', '-chassis_type=mx',
-                               '-firmware_version=' + config.get('firmware_version', '2026.26.6.1'), '-cache_exp_secs=900',
-                               '-oauth_reverse_proxy=https://activate.apple.com/',
-                               '-qq_music_api_reverse_proxy=https://qplaycloud.y.qq.com/rpc_proxy/fcgi-bin/music_open_api.fcg',
-                               '-qq_music_report_reverse_proxy=https://stat.y.qq.com/open/fcgi-bin/music_monitor_api.fcg',
-                               '-dir=' + str(firmware / 'opt/media-webapp')],
-               state, base)
+        media_help = command([firmware / 'usr/bin/media-webapp-server', '-h'], env=base, check=False)
+        launch('media-webapp', media_server_arguments(firmware, config['firmware_version'],
+                                                     media_help.stdout + media_help.stderr), state, base)
     launch("center", confined("/usr/tesla/UI/bin/QtCar",
                      [ui / "bin/QtCar", "-graphicssystem", "raster" if config.get("single_display") else "opengl", "--touch", "mouse", "--window", "1" if config.get("single_display") else "0.6",
                       "--size", "1920x1200" if config.get("single_display") else "1200x1920", "--rotate", "0", "--rate", "60", "--fps", "5", *addresses,

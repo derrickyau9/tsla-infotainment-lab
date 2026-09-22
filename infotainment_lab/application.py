@@ -97,6 +97,9 @@ class MainWindow(QMainWindow):
         self.environment, self.session = {}, {}
         self.library = []
         self.import_queue = list(initial_files or [])
+        self.import_setup_offered = False
+        self.pending_start = None
+        self.awaiting_setup_probe = False
         self.busy = False
         self.active_action = None
         self.notification = None
@@ -484,8 +487,8 @@ class MainWindow(QMainWindow):
             "A desktop workbench built from hands-on infotainment compatibility research. Import your own firmware, inspect the environment, and launch its real interface in separate desktop windows.",
             "一个从实际车机兼容性研究中整理出的桌面工作台。导入自备固件，检查环境，并在独立桌面窗口中运行真实车机界面。"), None, True))
         inner.addWidget(label(self.tr2(
-            f"Version {__version__} supports the tested 2026.26.6.1 Model S/X MCU2 build. Other images can be identified but require a matching profile. This is user-space compatibility, not complete hardware emulation.",
-            f"{__version__} 版本支持已验证的 2026.26.6.1 Model S/X MCU2 构建。其他镜像可以识别，但需要对应适配配置。这是用户态兼容运行，不是完整硬件仿真。"), "muted", True))
+            f"Version {__version__} includes Model S/X MCU2 profiles for 2026.8.3 and 2026.26.6.1. Other images use their matching platform profile. This is user-space compatibility, not complete hardware emulation.",
+            f"{__version__} 版本内置 2026.8.3 和 2026.26.6.1 Model S/X MCU2 配置，其他镜像使用对应的平台配置。这是用户态兼容运行，不是完整硬件仿真。"), "muted", True))
         inner.addWidget(label(self.tr2(
             "Bring your own firmware and recordings. The desktop provides local vehicle inputs, camera replay and browser integration. Vehicle services show their actual firmware response. Steering radius illustrates a 2.96 m wheelbase and 14.8:1 steering ratio.",
             "请自备固件与录像。桌面提供本地车辆输入、摄像头回放和浏览器集成，车辆服务会显示固件的实际响应。示意转弯半径采用 2.96 米轴距与 14.8:1 转向比。"), "muted", True))
@@ -559,11 +562,23 @@ class MainWindow(QMainWindow):
 
     def queue_imports(self, paths):
         self.import_queue.extend(paths)
+        self.import_setup_offered = False
         if not self.busy: self.next_import()
 
     def next_import(self):
-        if self.import_queue:
-            self.operation("import", "--path", self.import_queue.pop(0))
+        if self.busy or not self.import_queue:
+            return
+        if not self.environment:
+            self.bridge.call('probe')
+            return
+        if readiness(self.environment) in ('dependencies', 'virtual-image'):
+            # Keep the dropped files until setup completes. A cancelled prompt
+            # must not reappear on every background environment refresh.
+            if not self.import_setup_offered:
+                self.import_setup_offered = True
+                self.setup_dependencies()
+            return
+        self.operation("import", "--path", self.import_queue.pop(0))
 
     def refresh_library(self):
         selected = self.selected_item()
@@ -613,12 +628,23 @@ class MainWindow(QMainWindow):
         self.update_status()
 
     def start_session(self):
+        if self.busy:
+            return
         entry = self.selected_item()
         if not entry: return
         args = ["--id", entry["id"]]
         if self.maps_box.currentData(): args += ["--map-id", self.maps_box.currentData()]
         if not self.browser_box.isChecked(): args += ["--no-browser"]
         if not self.cluster_box.isChecked(): args += ["--no-cluster"]
+        state = readiness(self.environment)
+        if state in ('dependencies', 'virtual-image'):
+            self.pending_start = args
+            if not self.setup_dependencies():
+                self.pending_start = None
+            return
+        if state != 'ready':
+            self.show_message(self.setup_text(), True)
+            return
         self.operation("start", *args)
 
     def check_qemu(self):
@@ -665,6 +691,8 @@ class MainWindow(QMainWindow):
                             '下载 QEMU 依赖并构建新的 Debian 客体系统盘？已有虚拟机目录会保留，准备过程可能需要几分钟。')
         if QMessageBox.question(self, self.tr2("Runtime setup", "运行环境安装"), text) == QMessageBox.Yes:
             self.operation("setup")
+            return True
+        return False
 
     def send_steering(self, action):
         # Drop a repeat while the previous command is in flight. Never queue
@@ -672,10 +700,16 @@ class MainWindow(QMainWindow):
         self.bridge.call('steering', '--button', action)
 
     def received(self, action, result):
+        setup_checked = action == 'probe' and self.awaiting_setup_probe
+        if setup_checked:
+            self.awaiting_setup_probe = False
+            self.busy, self.active_action = False, None
         if action == 'vehicle-services': self.services_panel.acknowledge(bool(result.get('ok')))
         if action in ('start', 'stop', 'restart', 'import', 'setup', 'qemu-check'):
             self.busy, self.active_action = False, None
         if not result.get('ok'):
+            if action in ('setup', 'probe'):
+                self.pending_start = None
             if action == 'steering':
                 for button in self.wheel_buttons:
                     button.cancel_hold()
@@ -698,7 +732,14 @@ class MainWindow(QMainWindow):
             self.session = data.get('status', {})
             self.refresh_library()
             self.log_view.setPlainText(json.dumps(data, indent=2, ensure_ascii=False))
-            self.next_import()
+            if self.pending_start is not None and setup_checked:
+                arguments, self.pending_start = self.pending_start, None
+                if readiness(self.environment) == 'ready':
+                    self.operation('start', *arguments)
+                else:
+                    self.show_message(self.setup_text(), True)
+            else:
+                self.next_import()
             self.refresh_preview()
         elif action in ('status', 'start', 'stop', 'restart'):
             self.session = data
@@ -729,6 +770,8 @@ class MainWindow(QMainWindow):
             self.show_message(self.tr2('Added to your library. Your original file stays in place.', '已添加至固件库，原文件保留在原位置。'))
             self.next_import()
         elif action == 'setup':
+            self.busy, self.active_action = True, 'setup'
+            self.awaiting_setup_probe = True
             self.bridge.call('probe')
         elif action == 'logs':
             self.log_view.setPlainText('\n\n'.join(f'--- {name} ---\n{text}' for name, text in data.get('logs', {}).items()))
@@ -805,8 +848,10 @@ class MainWindow(QMainWindow):
         self.camera_status.setToolTip(camera.get('detail', ''))
         selected = self.selected_item()
         ready = readiness(self.environment) == 'ready'
+        can_prepare = readiness(self.environment) in ('dependencies', 'virtual-image')
         self.qemu_button.setEnabled(bool(selected and selected.get('kind', 'firmware') == 'firmware') and not self.busy)
-        self.start_button.setEnabled(bool(selected and selected.get('supported')) and ready and not self.busy and not live)
+        self.start_button.setEnabled(bool(selected and selected.get('supported')) and (ready or can_prepare) and not self.busy and not live)
+        self.start_button.setText(self.tr2('Prepare and start', '准备并启动') if can_prepare else self.tr2('Start device', '启动设备'))
         self.stop_button.setEnabled(live and not self.busy)
         self.engine_box.setEnabled(not live and not self.busy)
         self.vm_directory.setEnabled(not live and not self.busy)
@@ -998,6 +1043,24 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
+def show_control_panel(window, *, first_launch=False):
+    """Place a new panel on the primary screen; keep an existing panel in place."""
+    if window.isMinimized():
+        window.showNormal()
+    window.show()
+    if first_launch:
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            # Read the decorated frame after show(), in Qt's logical coordinates.
+            # A primary screen can have a negative origin in a multi-monitor setup.
+            available = screen.availableGeometry()
+            frame = window.frameGeometry()
+            window.move(available.x() + max(0, (available.width() - frame.width()) // 2),
+                        available.y() + max(0, (available.height() - frame.height()) // 2))
+    window.raise_()
+    window.activateWindow()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Infotainment Lab native desktop application")
     parser.add_argument("files", nargs="*")
@@ -1031,16 +1094,10 @@ def main():
     if args.language: QSettings("InfotainmentLab", "Desktop").setValue("language", args.language)
     window = MainWindow(args.files)
     window.show_page(args.page)
-    window.show()
-    window.raise_()
-    window.activateWindow()
+    show_control_panel(window, first_launch=True)
     if instance:
         def reopen(files):
-            if window.isMinimized():
-                window.showNormal()
-            window.show()
-            window.raise_()
-            window.activateWindow()
+            show_control_panel(window)
             QApplication.alert(window)
             if files:
                 window.queue_imports(files)

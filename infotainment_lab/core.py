@@ -8,6 +8,11 @@ from pathlib import Path
 import re
 import tempfile
 
+if __package__:
+    from . import __version__
+else:
+    from __init__ import __version__
+
 PACKAGE = Path(__file__).resolve().parent
 
 
@@ -84,7 +89,7 @@ def size_label(value: int) -> str:
 def public_report(status: dict, environment: dict) -> dict:
     """Export an allowlist: never include profiles, raw logs, paths or URLs."""
     return {
-        "application": "tsla-infotainment-lab", "version": "0.5.0",
+        "application": "tsla-infotainment-lab", "version": __version__,
         "session": {k: status.get(k) for k in ("phase", "profile", "components", "renderer", "accelerated", "started_at")},
         "environment": {k: environment.get(k) for k in ("platform", "architecture", "missing", "display_available", "audio_available", "systemd_available")},
         "audio": {k: status.get('audio_transport', {}).get(k) for k in ('phase', 'buffer_ms', 'playing', 'written_bytes', 'dropped_bytes')},

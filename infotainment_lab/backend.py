@@ -7,6 +7,7 @@ requires privilege. Runtime data never belongs to the source repository.
 from __future__ import annotations
 
 import argparse
+import grp
 import base64
 import io
 import importlib.util
@@ -17,6 +18,7 @@ import platform
 import re
 import pwd
 import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -32,14 +34,36 @@ from host_graphics import selection as graphics_selection
 DATA = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "tsla-infotainment-lab"
 UNIT = "tsla-infotainment-lab.service"
 PACKAGES = ["squashfs-tools", "squashfuse", "fuse3", "gcc", "binutils", "libx11-dev", "python3-dbus", "python3-gi",
-            "dbus-x11", "xserver-xephyr", "x11-utils", "xdotool", "mesa-utils", "pulseaudio-utils",
+            "dbus-x11", "dbus-user-session", "libpam-systemd", "systemd-sysv", "procps",
+            "xserver-xephyr", "x11-utils", "xdotool", "mesa-utils", "pulseaudio-utils",
             "alsa-utils", "libasound2-plugins", "libnss3", "libgbm1", "libatk-bridge2.0-0", "pkexec", "fonts-noto-cjk",
             "libxkbcommon-x11-0", "libxcb-cursor0", "libegl1", "libgl1", "libglx-mesa0", "python3-pil", "ffmpeg",
             "apparmor", "apparmor-utils", "gstreamer1.0-tools", "gstreamer1.0-alsa", "gstreamer1.0-plugins-base",
             "gstreamer1.0-plugins-good"]
 COMMANDS = ["unsquashfs", "squashfuse", "fusermount3", "gcc", "readelf", "Xephyr", "xdpyinfo",
-            "xdotool", "glxinfo", "dbus-run-session", "systemd-run", "pactl", "ffmpeg", "ffprobe",
+            "xdotool", "glxinfo", "dbus-run-session", "systemd-run", "pgrep", "sg", "pactl", "ffmpeg", "ffprobe",
             "apparmor_parser", "aa-exec"]
+RUNTIME_DIRECTORIES = ("/run/chromium", "/run/chromium/policies", "/run/chromium/policies/chromium",
+                       "/run/chromium/policies/chromium-card", "/run/chromium/policies/chromium-fullscreen",
+                       "/opt/games/run", "/opt/games/run/chromium-cache-files", "/opt/games/run/i2v")
+
+
+def service_group_ready():
+    try:
+        group = grp.getgrnam('dvaccess')
+    except KeyError:
+        return False
+    return group.gr_gid in (os.getgid(), *os.getgroups()) or pwd.getpwuid(os.getuid()).pw_name in group.gr_mem
+
+
+def session_command(runtime, config):
+    argv = ['/usr/bin/python3', str(runtime / 'supervisor.py'), str(config)]
+    # The user manager can predate first-run enrollment even when this worker
+    # has fresh groups. Add dvaccess, then restore the original primary GID:
+    # FUSE requires it to match the user who mounted the read-only image.
+    primary = grp.getgrgid(os.getgid()).gr_name
+    restore_primary = ['sg', primary, '-c', shlex.join(argv)]
+    return ['sg', 'dvaccess', '-c', shlex.join(restore_primary)]
 
 
 def run(argv, *, timeout=30, check=True, env=None):
@@ -72,7 +96,7 @@ def probe() -> dict:
             "architecture": platform.machine(), "missing": missing, "display_available": display,
             "audio_available": audio, "systemd_available": bool(shutil.which("systemctl")) and systemctl("show-environment").returncode == 0,
             "fuse_available": os.access("/dev/fuse", os.R_OK | os.W_OK), "root_user": os.getuid() == 0,
-            "runtime_ready": all(os.access(p, os.W_OK) for p in ('/opt/games/run/chromium-cache-files', '/opt/games/run/i2v')),
+            "runtime_ready": service_group_ready() and all(os.path.isdir(p) and os.access(p, os.W_OK) for p in RUNTIME_DIRECTORIES),
             "library": load_json(DATA / "library.json", []), "status": status()}
 
 
@@ -257,7 +281,7 @@ def start(identifier: str, map_id: str | None, browser: bool, cluster: bool):
     systemctl("reset-failed", UNIT)
     extra_env = ['--setenv=XAUTHORITY=' + os.environ['XAUTHORITY']] if os.environ.get('XAUTHORITY') else []
     run(["systemd-run", "--user", "--unit=" + UNIT, "--collect", *extra_env, "--property=KillMode=control-group",
-         "--property=TimeoutStopSec=8", "/usr/bin/python3", runtime / "supervisor.py", session / "config.json"])
+         "--property=TimeoutStopSec=8", *session_command(runtime, session / 'config.json')])
     return status()
 
 
@@ -417,6 +441,26 @@ def stop():
     return status()
 
 
+def prepare_runtime_directories(owner, root=Path('/')):
+    """Create owned runtime directories and restore volatile ones after reboot."""
+    for name in RUNTIME_DIRECTORIES:
+        path = root / name.lstrip('/')
+        if any(p.is_symlink() for p in (path, *path.parents)):
+            raise RuntimeError("A runtime directory is a symbolic link; automatic setup has left it unchanged.")
+        if not path.exists():
+            path.mkdir(parents=True, mode=0o755)
+            os.chown(path, owner.pw_uid, owner.pw_gid)
+        elif not path.is_dir() or path.stat().st_uid != owner.pw_uid:
+            raise RuntimeError(f"Runtime directory {name} belongs to another user or is not a directory. Its contents were left unchanged.")
+    config = root / 'etc/tmpfiles.d/tsla-infotainment-lab.conf'
+    if any(p.is_symlink() for p in (config, *config.parents)):
+        raise RuntimeError('The runtime directory configuration is a symbolic link; it was left unchanged.')
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('# Restore Infotainment Lab directories after Linux restarts.\n' + ''.join(
+        f'd {name} 0755 {owner.pw_uid} {owner.pw_gid} -\n' for name in RUNTIME_DIRECTORIES))
+    config.chmod(0o644)
+
+
 def setup(uid: int):
     if os.geteuid() != 0:
         raise RuntimeError("Dependency setup needs an administrator. The infotainment session itself runs without root.")
@@ -424,22 +468,38 @@ def setup(uid: int):
     if uid < 1000:
         raise ValueError("Choose a normal desktop user for runtime ownership.")
     run(["apt-get", "update"], timeout=300)
-    run(["apt-get", "install", "-y", *PACKAGES], timeout=900)
+    run(["apt-get", "install", "-y", *PACKAGES], timeout=900,
+        env=dict(os.environ, DEBIAN_FRONTEND='noninteractive'))
+    try:
+        grp.getgrnam('dvaccess')
+    except KeyError:
+        run(['groupadd', '--system', 'dvaccess'])
+    # The service library expects this named group when creating local sockets.
+    # Use a host-assigned GID; firmware numeric IDs can collide with host groups.
+    run(['usermod', '--append', '--groups', 'dvaccess', owner.pw_name])
     policy_source = PACKAGE / "runtime/media-apparmor.profile"
     policy_target = Path("/etc/apparmor.d/tsla-infotainment-lab-media")
     if policy_target.is_symlink():
         raise RuntimeError("The media AppArmor policy path is a symbolic link; automatic setup has left it unchanged.")
     shutil.copyfile(policy_source, policy_target)
     policy_target.chmod(0o644)
-    if Path("/sys/module/apparmor/parameters/enabled").read_text().strip().upper() == "Y":
+    apparmor_enabled = Path('/sys/module/apparmor/parameters/enabled')
+    if apparmor_enabled.exists() and apparmor_enabled.read_text().strip().upper() == "Y":
+        if not os.path.ismount('/sys/kernel/security'):
+            run(['mount', '-t', 'securityfs', '-o', 'nosuid,nodev,noexec', 'securityfs', '/sys/kernel/security'])
+        if 'microsoft' in platform.release().lower():
+            unit = Path('/etc/systemd/system/tsla-infotainment-lab-securityfs.service')
+            if unit.is_symlink():
+                raise RuntimeError('The security interface service is a symbolic link; it was left unchanged.')
+            shutil.copyfile(PACKAGE / 'runtime/wsl-securityfs.service', unit)
+            run(['systemctl', 'daemon-reload'])
+            run(['systemctl', 'enable', unit.name])
         run(["apparmor_parser", "-r", policy_target])
-    for name in ("/run/chromium", "/run/chromium/policies", "/run/chromium/policies/chromium", "/run/chromium/policies/chromium-card", "/run/chromium/policies/chromium-fullscreen", "/opt/games/run", "/opt/games/run/chromium-cache-files", "/opt/games/run/i2v"):
-        path = Path(name)
-        if any(p.is_symlink() for p in (path, *path.parents)):
-            raise RuntimeError("A runtime directory is a symbolic link; automatic setup has left it unchanged.")
-        if not path.exists():
-            path.mkdir(parents=True, mode=0o755)
-            os.chown(path, owner.pw_uid, owner.pw_gid)
+    prepare_runtime_directories(owner)
+    # Minimal Debian installations may acquire their first user manager here,
+    # after libpam-systemd and dbus-user-session have been installed.
+    if Path('/proc/1/comm').read_text().strip() == 'systemd':
+        run(['systemctl', 'start', f'user@{uid}.service'], timeout=45)
     return {"installed": True, "media_profiles": "installed"}
 
 

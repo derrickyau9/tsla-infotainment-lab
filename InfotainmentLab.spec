@@ -10,7 +10,7 @@ datas = [(str(root / 'infotainment_lab' / '*.py'), 'infotainment_lab'),
 datas += [(str(path), 'infotainment_lab/assets') for path in (root / 'infotainment_lab' / 'assets').glob('*.svg')]
 datas += [(str(path), 'infotainment_lab/runtime')
           for path in sorted((root / 'infotainment_lab' / 'runtime').iterdir())
-          if path.is_file() and path.suffix in ('.py', '.c', '.conf', '.html', '.profile', '.json')]
+          if path.is_file() and path.suffix in ('.py', '.c', '.conf', '.html', '.profile', '.json', '.service')]
 a = Analysis([str(root / 'run_app.py')], pathex=[str(root)], datas=datas, hiddenimports=[],
              excludes=['tkinter'], noarchive=False)
 pyz = PYZ(a.pure)

@@ -19,6 +19,8 @@ def test_profile_requires_both_version_and_variant():
     assert profile_for('2026.26.6.1', 'ryzen') is None
     assert profile_for('2026.26.6.5', 'modelsx_info2')['experimental'] is True
     assert profile_for('2026.26.6.1', 'modelsx_info2').get('experimental') is None
+    assert profile_for('2026.8.3', 'modelsx_info2')['id'] == 'mcu2-2026.8.3'
+    assert not profile_for('2026.8.3', 'modelsx_info2').get('experimental')
     assert profile_for('invalid', 'modelsx_info2') is None
 
 

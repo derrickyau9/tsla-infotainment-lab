@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2 — 2026-09-21
+
+Fix 2026.8.3 startup crashes and simplify first-run setup.
+
+修复 2026.8.3 启动崩溃，完善首次安装与启动。
+
 ## 0.5.1 — 2026-09-16 · Startup and display fixes
 
 - Fixed a startup error that could close the native Linux/WSL session before either screen appeared.

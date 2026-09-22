@@ -69,6 +69,65 @@ def test_native_service_directory_is_private_and_rejects_symlinks(tmp_path):
         supervisor.prepare_service_sockets(private)
 
 
+def test_runtime_setup_restores_volatile_directories_after_reboot(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which('systemd-tmpfiles'):
+        pytest.skip('systemd-tmpfiles is required for the reboot check')
+    owner = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+    backend.prepare_runtime_directories(owner, root=tmp_path)
+    sentinel = tmp_path / 'opt/games/run/i2v/keep'
+    sentinel.write_text('existing application data')
+    shutil.rmtree(tmp_path / 'run')
+    result = subprocess.run(['systemd-tmpfiles', '--create', '--root=' + str(tmp_path),
+                             str(tmp_path / 'etc/tmpfiles.d/tsla-infotainment-lab.conf')], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    for name in backend.RUNTIME_DIRECTORIES:
+        path = tmp_path / name.lstrip('/')
+        assert path.is_dir()
+        assert path.stat().st_uid == owner.pw_uid
+    assert sentinel.read_text() == 'existing application data'
+
+
+def test_runtime_setup_rejects_symlink_without_touching_target(tmp_path):
+    owner = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (tmp_path / 'run').mkdir()
+    (tmp_path / 'run/chromium').symlink_to(outside, target_is_directory=True)
+    with pytest.raises(RuntimeError, match='symbolic link'):
+        backend.prepare_runtime_directories(owner, root=tmp_path)
+    assert list(outside.iterdir()) == []
+
+
+def test_missing_socket_group_is_not_ready(monkeypatch):
+    def missing(_):
+        raise KeyError('dvaccess')
+    monkeypatch.setattr(backend.grp, 'getgrnam', missing)
+    assert backend.service_group_ready() is False
+
+
+def test_first_session_uses_new_group_membership_without_restarting_user_manager(monkeypatch):
+    import shlex
+    group = SimpleNamespace(gr_gid=54321, gr_mem=['labtest'])
+    monkeypatch.setattr(backend.grp, 'getgrnam', lambda _: group)
+    monkeypatch.setattr(backend.grp, 'getgrgid', lambda _: SimpleNamespace(gr_name='labtest'))
+    monkeypatch.setattr(backend.pwd, 'getpwuid', lambda _: SimpleNamespace(pw_name='labtest'))
+    monkeypatch.setattr(backend.os, 'getgid', lambda: 1000)
+    monkeypatch.setattr(backend.os, 'getgroups', lambda: [1000])
+    assert backend.service_group_ready()
+    runtime = Path("/tmp/lab space/'quoted'/engine")
+    config = Path('/tmp/lab space/session/config.json')
+    command = backend.session_command(runtime, config)
+    assert command[:3] == ['sg', 'dvaccess', '-c']
+    restored = shlex.split(command[3])
+    assert restored[:3] == ['sg', 'labtest', '-c']
+    assert shlex.split(restored[3]) == ['/usr/bin/python3', str(runtime / 'supervisor.py'), str(config)]
+    monkeypatch.setattr(backend.os, 'getgroups', lambda: [1000, 54321])
+    # The caller's groups do not establish those of an older systemd user manager.
+    assert backend.session_command(runtime, config) == command
+
+
 def test_media_recovery_backs_off_and_stops_after_two_retries(monkeypatch):
     launches = []
     monkeypatch.setattr(supervisor, 'restart_specs', {'spotify': ('args', 'state', 'env')})

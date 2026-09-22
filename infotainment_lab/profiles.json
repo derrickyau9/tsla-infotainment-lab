@@ -2,6 +2,16 @@
   "schema": 1,
   "profiles": [
     {
+      "id": "mcu2-2026.8.3",
+      "version": "2026.8.3",
+      "variant": "modelsx_info2",
+      "name": "Model S / X · MCU2",
+      "architecture": "x86_64",
+      "center_build_id": "1d8717b171735b1127998a758c5700c045fcd719",
+      "cluster_build_id": "806aea3e446126fc9d83ecb01d50926e14a5c9e9",
+      "validation": "Fresh Debian 13 WSL2 / Windows native panel / AMD D3D12"
+    },
+    {
       "id": "mcu2-2026.26.6.1",
       "version": "2026.26.6.1",
       "variant": "modelsx_info2",

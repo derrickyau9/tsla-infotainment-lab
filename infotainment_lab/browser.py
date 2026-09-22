@@ -1,5 +1,6 @@
 """Profiles for the firmware's ordinary desktop Chromium instances."""
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 
 MODES = {
@@ -7,6 +8,24 @@ MODES = {
     'card': ('ChromiumCard', 'ChromiumCard', 'chromium-card'),
     'theater': ('ChromiumFullscreen', 'Theater', 'chromium-fullscreen'),
 }
+
+
+def media_server_arguments(firmware: Path, version: str, help_text: str) -> list[str]:
+    """Use the media server's own CLI contract across firmware generations."""
+    supported = set(re.findall(r'^\s+-(\w+)(?:\s|$)', help_text, re.MULTILINE))
+    required = {'bind', 'port', 'dir'}
+    if not required <= supported:
+        raise ValueError('Could not identify the media server launch options in this firmware.')
+    options = {
+        'bind': '127.0.0.1', 'port': '9000', 'secondary_port': '9007', 'tertiary_port': '9009',
+        'platform_type': 'intel', 'chassis_type': 'mx', 'firmware_version': version,
+        'cache_exp_secs': '900', 'oauth_reverse_proxy': 'https://activate.apple.com/',
+        'qq_music_api_reverse_proxy': 'https://qplaycloud.y.qq.com/rpc_proxy/fcgi-bin/music_open_api.fcg',
+        'qq_music_report_reverse_proxy': 'https://stat.y.qq.com/open/fcgi-bin/music_monitor_api.fcg',
+        'dir': str(firmware / 'opt/media-webapp'),
+    }
+    return [str(firmware / 'usr/bin/media-webapp-server'),
+            *(f'-{key}={value}' for key, value in options.items() if key in supported)]
 
 
 def media_health(components, center_log):

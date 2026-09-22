@@ -4,7 +4,7 @@
 
 Run Tesla infotainment on your own computer, with the center display and instrument cluster in separate desktop windows. A native Qt app handles your firmware library, driving controls, browser windows, cameras, and recorded drives.
 
-Infotainment Lab runs on Linux and Windows with Debian WSL2. The Material 3 control panel supports native and QEMU desktop sessions. **0.5.1** fixes native startup and QEMU idle-display stalls.
+Infotainment Lab runs on Linux and Windows with Debian WSL2. The Material 3 control panel supports native and QEMU desktop sessions, with guided dependency installation on first use.
 
 ![Device manager with the light theme](docs/screenshots/material-devices-en.png)
 
@@ -12,7 +12,7 @@ Infotainment Lab runs on Linux and Windows with Debian WSL2. The Material 3 cont
 
 **You need your own compatible Firmware Dump.** Firmware and maps are not included in this repository or its downloads. Obtain a dump you have permission to use; this project does not provide extraction tools or export tutorials.
 
-The app reads fonts and vehicle assets from your selected image. Model S/X MCU2 images use a center display and instrument cluster; ICE images use a landscape center display. The built-in MCU2 profile is for **2026.26.6.1**. Other versions use the matching platform profile.
+The app reads fonts and vehicle assets from your selected image. Model S/X MCU2 images use a center display and instrument cluster; ICE images use a landscape center display. Built-in MCU2 profiles cover **2026.8.3** and **2026.26.6.1**. Other versions use the matching platform profile.
 
 ## Get started
 
@@ -20,8 +20,8 @@ You need an x86_64 computer and a Linux graphical desktop. On Windows, install *
 
 1. Download and fully extract a release archive. Keep the `_internal` folder beside the executable.
 2. For the Linux app, run `bash Launch-Linux.sh`, or double-click **Launch-WSL.cmd** on Windows. The Windows control-panel package starts with **InfotainmentLab.exe**.
-3. Select **Prepare computer** to install the Linux runtime components.
-4. Drop your firmware image into **Devices**, select it, then choose **Start device**.
+3. Drop your firmware image into **Devices**. On a new computer, accept the runtime installation prompt; the import continues when installation finishes.
+4. Select the device and choose **Start device**. If setup is needed for an existing device, **Prepare and start** handles both steps.
 5. Use **Center** and **Cluster** in the toolbar to bring a display forward. **Capture** saves both screens as PNGs.
 
 Run the app as your normal desktop user. Setup asks for administrator access when it needs to install packages. Linux binary downloads require glibc 2.41 or newer.
@@ -41,6 +41,8 @@ bash Launch-Linux.sh
 The launcher creates a Python environment and installs Qt on first use. On Windows, use **Launch-WSL.cmd** from the checkout. To select another distribution, run `Launch-WSL.ps1 -Distribution <name>` in PowerShell.
 
 For a Start-menu shortcut, run `scripts/install-wsl-shortcut.ps1`. If the window does not open, launch from a terminal and check `~/.local/state/tsla-infotainment-lab/launcher.log`.
+
+If even `xclock` in Debian does not appear, follow the [Windows display troubleshooting steps](docs/windows-display.md). The Windows control panel opens independently of WSLg; the firmware's Center and Cluster windows still need the Linux display connection.
 
 ### QEMU mode
 

@@ -1,6 +1,25 @@
 from pathlib import Path
 import pytest
-from infotainment_lab.browser import MODES, browser_arguments, browser_url, media_browser_arguments, media_health
+from infotainment_lab.browser import MODES, browser_arguments, browser_url, media_browser_arguments, media_health, media_server_arguments
+
+
+@pytest.mark.parametrize('extra_ports', [False, True])
+def test_media_server_uses_only_options_exposed_by_its_firmware(tmp_path, extra_ports):
+    help_text = 'Usage:\n  -bind string\n  -port int\n  -dir string\n  -firmware_version string\n'
+    if extra_ports:
+        help_text += '  -secondary_port int\n  -tertiary_port int\n'
+    args = media_server_arguments(tmp_path, '2026.8.3', help_text)
+    assert '-bind=127.0.0.1' in args
+    assert '-port=9000' in args
+    assert '-firmware_version=2026.8.3' in args
+    assert f'-dir={tmp_path / "opt/media-webapp"}' in args
+    assert ('-secondary_port=9007' in args) is extra_ports
+    assert ('-tertiary_port=9009' in args) is extra_ports
+
+
+def test_unrecognized_media_help_cannot_drop_local_bind_option(tmp_path):
+    with pytest.raises(ValueError, match='launch options'):
+        media_server_arguments(tmp_path, '2026.8.3', 'error loading the media server')
 
 
 def test_media_health_distinguishes_live_processes_from_rejected_native_transport():

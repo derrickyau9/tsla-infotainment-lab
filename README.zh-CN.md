@@ -4,7 +4,7 @@
 
 在自己的电脑上运行车机软件，把中控和仪表盘作为独立桌面窗口打开。原生 Qt 应用负责固件管理、驾驶控制、浏览器、摄像头和行驶记录回放。
 
-支持 Linux，以及安装了 Debian WSL2 的 Windows。Material 3 控制面板提供原生和 QEMU 两种启动方式。**0.5.1** 修复原生启动和 QEMU 闲置后的显示卡顿。
+支持 Linux，以及安装了 Debian WSL2 的 Windows。Material 3 控制面板提供原生和 QEMU 两种启动方式，首次使用会引导安装所需运行组件。
 
 ![设备管理器](docs/screenshots/material-devices-en.png)
 
@@ -12,7 +12,7 @@
 
 **你需要自行准备兼容的 Firmware Dump。** 仓库和发行包均不包含固件或地图。请使用你有权使用的固件；项目不提供提取工具或导出教程。
 
-字体和车辆资源直接从所选固件读取。Model S/X MCU2 固件使用中控与仪表双屏，ICE 固件使用横向中控屏。内置 MCU2 配置对应 **2026.26.6.1**，其他版本按平台选择适配配置。
+字体和车辆资源直接从所选固件读取。Model S/X MCU2 固件使用中控与仪表双屏，ICE 固件使用横向中控屏。内置 MCU2 配置对应 **2026.8.3** 和 **2026.26.6.1**，其他版本按平台选择适配配置。
 
 ## 开始使用
 
@@ -20,8 +20,8 @@
 
 1. 下载发行包并完整解压，保留可执行文件旁边的 `_internal` 文件夹。
 2. Linux 应用通过 `bash Launch-Linux.sh` 启动；Windows 下可双击 **Launch-WSL.cmd**。下载 Windows 控制面板包后，使用 **InfotainmentLab.exe**。
-3. 点击“准备电脑”，安装 Linux 运行组件。
-4. 把固件拖入“设备”页，选中后点击“启动设备”。
+3. 将固件拖入“设备”页。新电脑会提示安装运行组件，确认后自动安装并继续导入。
+4. 选中设备后点击“启动设备”。已有设备需要补装环境时，点击“准备并启动”即可连续完成。
 5. 使用顶部“中控”和“仪表”按钮打开对应窗口。“截图”会保存两块屏幕的 PNG 图片。
 
 请以普通桌面用户运行。安装系统组件时，应用会请求管理员权限。Linux 二进制包需要 glibc 2.41 或更高版本。
@@ -41,6 +41,8 @@ bash Launch-Linux.sh
 首次启动会创建 Python 环境并安装 Qt。Windows 下可使用项目中的 **Launch-WSL.cmd**。需要指定其他发行版时，在 PowerShell 中运行 `Launch-WSL.ps1 -Distribution <名称>`。
 
 运行 `scripts/install-wsl-shortcut.ps1` 可以添加开始菜单快捷方式。如果窗口没有出现，从终端启动可查看错误，启动日志位于 `~/.local/state/tsla-infotainment-lab/launcher.log`。
+
+如果 Debian 中的 `xclock` 也不显示，请按 [Windows 窗口排查步骤](docs/windows-display.md)检查 WSLg。Windows 原生控制面板可以独立打开，但固件中控和仪表窗口仍需要 Linux 显示链路。
 
 ### QEMU 模式
 

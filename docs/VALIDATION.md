@@ -1,5 +1,56 @@
 # Validation record
 
+## Version 0.5.2: fresh Debian startup (2026-09-21)
+
+The first-run checks use disposable Debian 13 WSL2 distributions imported from
+a new debootstrap minbase image with Python 3 and systemd, a new normal user, no firmware library,
+no application settings, and no installed lab dependencies. They share the
+existing Windows 11 host and its WSLg/GPU driver; this is not a test on another
+physical Windows computer.
+
+- User-supplied `2026.8.3.mcu2` reproduced the reported center exit code `-11`.
+  The center, cluster and Spotify logs all ended at a failed group lookup while
+  creating Unix service sockets. The host lacked `dvaccess`. Creating the group
+  removed the common crash without changing a firmware binary.
+- Setup now enrolls the desktop user in that host-assigned group. The session
+  launcher refreshes membership for an already running user manager while
+  preserving the mount owner's primary GID; changing that GID caused FUSE to
+  reject the firmware mount during an intermediate first-run attempt.
+- The minimal distribution also exposed missing user-session packages and an
+  unmounted securityfs interface. Setup installs the packages and arranges the
+  securityfs mount before AppArmor loads on subsequent WSL starts.
+- The 2026.8.3 media web server rejected `-secondary_port`. Launch arguments now
+  follow its own help output, including additional ports only when supported.
+- Actual center and cluster captures rendered the native interface and vehicle
+  model. Both display probes reported AMD D3D12 acceleration. Spotify, the media
+  adapter/server, Chromium browser/card/theater/media, and visualization stayed
+  alive. Running media services does not establish account sign-in or DRM playback.
+- Stopping and restarting the test distribution restored `/run/chromium`, the
+  user manager and installed profiles without another dependency installation.
+- A final empty instance completed setup, import, start, 45 seconds of stable
+  runtime and stop through the Windows GUI in 248.2 seconds. All four worker
+  operations succeeded without manual changes inside the distribution.
+- Both 0.5.2 directory bundles opened and saved their rendered windows. The
+  Windows bundle's embedded worker also completed setup and launched the 8.3
+  dual-screen session; its exported report showed every component running and
+  AMD D3D12 acceleration. Both archives contain the WSL boot service file.
+- Automated source checks passed: Windows 229 passed / 34 Linux-only skips;
+  Debian 263 passed. GUI coverage includes queued imports during setup, cancelled
+  and failed installation, start-after-setup checks, and multi-monitor placement.
+
+`scripts/qa-first-run.py` exercises the real Windows panel and WSL worker against
+an explicitly selected disposable distribution. It accepts the install dialog,
+imports the supplied image, starts the device through the panel, waits for all
+expected components to remain running for 45 seconds, saves the panel and status,
+and stops the session. It refuses a distribution with an existing library or
+prepared runtime. No firmware is part of the script or CI.
+
+```powershell
+.venv\Scripts\python.exe scripts/qa-first-run.py --distribution <disposable-debian> --firmware <local-mcu2-file> --install-runtime
+```
+
+Results and screenshots are saved under `build/qa-first-run/`, outside Git.
+
 ## Version 0.5.1: startup and display fixes (2026-09-16)
 
 - Native Linux/WSL startup was failing before the supervisor loaded because the

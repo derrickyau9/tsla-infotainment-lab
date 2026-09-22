@@ -129,3 +129,69 @@ def test_camera_routes_sources_to_worker_and_reports_actual_health(monkeypatch):
     assert '固件正在接收' in window.camera_status.text()
     assert window.camera_path.text() == '/tmp/tesla-sim/v4l2-back.rgb'
     window.close()
+
+
+def test_first_drop_installs_dependencies_then_imports_original_file(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    calls = []
+    monkeypatch.setattr(Bridge, 'call', lambda _, *args: calls.append(args) or True)
+    monkeypatch.setattr(application.QMessageBox, 'question', lambda *args: application.QMessageBox.Yes)
+    window = MainWindow(['C:/My firmware/device.mcu2'])
+    missing = ready_environment() | {'missing': ['unsquashfs'], 'runtime_ready': False}
+    window.received('probe', {'ok': True, 'data': missing})
+    assert calls[-1] == ('setup',)
+    assert window.import_queue == ['C:/My firmware/device.mcu2']
+    assert not any(call[0] == 'import' for call in calls)
+    window.received('setup', {'ok': True, 'data': {}})
+    assert calls[-1] == ('probe',)
+    window.received('probe', {'ok': True, 'data': ready_environment()})
+    assert calls[-1] == ('import', '--path', 'C:/My firmware/device.mcu2')
+    assert window.import_queue == []
+    window.received('import', {'ok': True, 'data': device()})
+    window.close()
+
+
+def test_cancelled_setup_keeps_drop_and_does_not_repeat_prompt(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(Bridge, 'call', lambda *args: True)
+    prompts = []
+    monkeypatch.setattr(application.QMessageBox, 'question',
+                        lambda *args: prompts.append(True) or application.QMessageBox.No)
+    window = MainWindow(['device.mcu2'])
+    missing = ready_environment() | {'missing': ['unsquashfs']}
+    for _ in range(2):
+        window.received('probe', {'ok': True, 'data': missing})
+    assert len(prompts) == 1
+    assert window.import_queue == ['device.mcu2']
+    assert not window.busy
+    window.close()
+
+
+@pytest.mark.parametrize('outcome', ['ready', 'display-unavailable', 'setup-failed', 'cancelled'])
+def test_prepare_and_start_continues_only_after_successful_environment_check(monkeypatch, outcome):
+    app = QApplication.instance() or QApplication([])
+    calls = []
+    monkeypatch.setattr(Bridge, 'call', lambda _, *args: calls.append(args) or True)
+    monkeypatch.setattr(application.QMessageBox, 'question',
+                        lambda *args: application.QMessageBox.No if outcome == 'cancelled' else application.QMessageBox.Yes)
+    window = MainWindow()
+    window.environment = ready_environment() | {'runtime_ready': False}
+    window.library = [device()]
+    window.refresh_library()
+    window.browser_box.setChecked(False)
+    assert window.start_button.isEnabled()
+    window.start_session()
+    if outcome == 'cancelled':
+        assert not any(call[0] == 'setup' for call in calls)
+    elif outcome == 'setup-failed':
+        window.received('setup', {'ok': False, 'error': 'Package installation failed'})
+    else:
+        window.received('setup', {'ok': True, 'data': {}})
+        environment = ready_environment() | {'display_available': outcome == 'ready'}
+        window.received('probe', {'ok': True, 'data': environment})
+    starts = [call for call in calls if call[0] == 'start']
+    assert starts == ([('start', '--id', 'a'*16, '--no-browser')] if outcome == 'ready' else [])
+    assert window.pending_start is None
+    if outcome == 'ready':
+        window.received('start', {'ok': True, 'data': {'phase': 'starting'}})
+    window.close()
