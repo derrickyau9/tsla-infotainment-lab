@@ -12,7 +12,11 @@ Infotainment Lab runs on Linux and Windows with Debian WSL2. The Material 3 cont
 
 **You need your own compatible Firmware Dump.** Firmware and maps are not included in this repository or its downloads. Obtain a dump you have permission to use; this project does not provide extraction tools or export tutorials.
 
-The app reads fonts and vehicle assets from your selected image. Model S/X MCU2 images use a center display and instrument cluster; ICE images use a landscape center display. Built-in MCU2 profiles cover **2026.8.3** and **2026.26.6.1**. Other versions use the matching platform profile.
+For obtaining compatible firmware images, you may also refer to the third-party resources available at:
+
+https://lunars.dev/
+
+Note: lunars.dev is an independent third-party resource and is not affiliated with or maintained by this project.
 
 ## Get started
 
