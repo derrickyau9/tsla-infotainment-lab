@@ -5,6 +5,7 @@ from infotainment_lab.vehicle_services import (
     CAPABILITIES, FIELD_SPECS, DisplayWriter, PreferenceSync, VehicleServices,
     decode_value, display_values, speed_display_values,
     replay_location, equivalent, PREFERENCES, CENTER_CHANNELS, media_network_values,
+    MEDIA_ADAPTER, SPOTIFY_SERVER, MediaResume, sync_media_browser,
 )
 
 
@@ -271,6 +272,91 @@ def test_decoder_preserves_boolean_and_drops_invalid_values():
     assert decode_value("<invalid>") is None
     assert decode_value("nan") is None
     assert decode_value("Miles") == "Miles"
+
+
+class MediaDisplay(FakeDisplay):
+    def DataSetValueRequest(self, name, value, timeout):
+        # Qt accepts typed lists and ISO dates, but returns formatted text.
+        if name == 'MEDIAGUI_visibleSources':
+            assert isinstance(value, tuple)
+            value = '[' + ','.join(value) + ']'
+        if name == 'SPOTIFY_serverIsUp':
+            assert value == '2026-12-17T11:24:33'
+            value = 'Thu Dec 17 11:24:33 2026'
+        return super().DataSetValueRequest(name, value, timeout)
+
+
+@pytest.mark.parametrize('batch', [None, batch_calls])
+def test_media_browser_relays_live_state_and_recovers_after_disconnect(batch):
+    center, adapter, spotify = MediaDisplay(), MediaDisplay(), MediaDisplay()
+    center.values.update(GUI_canUseInternet=True, GUI_dayMode=True, GUI_audioReady=True,
+                         MEDIAGUI_visibleSources='[13,Spotify,TuneInWeb]', MEDIA_lastBrowsingSourceType='TuneInWeb',
+                         MUSIC_websocketConnected='<invalid>', SPOTIFY_serverIsUp='<invalid>',
+                         SPOTIFY_sdkHasConnectivity='<invalid>', SPOTIFY_sdkConnectedToSpotify='<invalid>')
+    adapter.values.update(GUI_canUseInternet=False, GUI_dayMode=False, MEDIAGUI_visibleSources='<invalid>',
+                          MEDIA_lastBrowsingSourceType='', MUSIC_websocketConnected=True, MUSIC_localAuthState=True)
+    spotify.values.update(GUI_audioReady=False, SPOTIFY_serverIsUp='Thu Dec 17 11:24:33 2026',
+                          SPOTIFY_sdkHasConnectivity=True, SPOTIFY_sdkConnectedToSpotify=False)
+    ui = DisplayWriter(center, batch=batch)
+    services = {MEDIA_ADAPTER: DisplayWriter(adapter, batch=batch), SPOTIFY_SERVER: DisplayWriter(spotify, batch=batch)}
+    report = sync_media_browser(ui, services)
+    assert report['connected'] and set(report['signals'].values()) == {'accepted'}
+    assert center.values['SPOTIFY_serverIsUp'] == spotify.values['SPOTIFY_serverIsUp']
+    assert center.values['SPOTIFY_sdkConnectedToSpotify'] is False
+    assert adapter.values['MEDIA_lastBrowsingSourceType'] == 'TuneInWeb'
+    assert adapter.values['MEDIAGUI_visibleSources'] == center.values['MEDIAGUI_visibleSources']
+    assert adapter.values['GUI_canUseInternet'] and spotify.values['GUI_audioReady']
+    assert 'MUSIC_localAuthState' not in adapter.reads
+    for display in (center, adapter, spotify):
+        display.writes.clear()
+    sync_media_browser(ui, services)
+    assert not (center.writes or adapter.writes or spotify.writes)
+    center.values.update(GUI_canUseInternet=False, MEDIA_lastBrowsingSourceType='13')
+    adapter.values['MUSIC_websocketConnected'] = False
+    assert not sync_media_browser(ui, services)['connected']
+    assert center.values['MUSIC_websocketConnected'] is False
+    assert adapter.values['MEDIA_lastBrowsingSourceType'] == '13'
+    assert not adapter.values['GUI_canUseInternet']
+    adapter.values['MUSIC_websocketConnected'] = True
+    assert sync_media_browser(ui, {MEDIA_ADAPTER: services[MEDIA_ADAPTER]})['connected']
+
+
+def test_media_browser_ignores_unavailable_or_invalid_values():
+    center, adapter, spotify = MediaDisplay(), MediaDisplay(), MediaDisplay()
+    center.values.update(MUSIC_websocketConnected='<invalid>', SPOTIFY_serverIsUp='<invalid>')
+    adapter.values['MUSIC_websocketConnected'] = '<invalid>'
+    spotify.values['SPOTIFY_serverIsUp'] = 'unknown'
+    services = {MEDIA_ADAPTER: DisplayWriter(adapter), SPOTIFY_SERVER: DisplayWriter(spotify)}
+    assert not sync_media_browser(DisplayWriter(center), services)['connected']
+    assert not (center.writes or adapter.writes or spotify.writes)
+
+
+def test_resume_only_reopens_a_stable_visible_web_source_once():
+    display = MediaDisplay()
+    display.values.update(GUI_activeAppView='media', GUI_currentMusicURL=MediaResume.ROOT + '/',
+                          MEDIA_lastBrowsingSourceType='TuneInWeb', MEDIAGUI_visibleSources='[Spotify,TuneInWeb]')
+    ui, resume = DisplayWriter(display), MediaResume()
+    assert resume.poll(ui, 0) is None
+    display.values['GUI_activeAppView'] = 'arcade'
+    assert resume.poll(ui, 2) is None
+    display.values['GUI_activeAppView'] = 'media'
+    assert resume.poll(ui, 3) is None
+    display.values['MEDIA_lastBrowsingSourceType'] = 'Spotify'
+    assert resume.poll(ui, 5) is None
+    assert resume.poll(ui, 7) == 'spotify'
+    assert resume.poll(ui, 9) is None
+
+
+@pytest.mark.parametrize('view,source,path', [('media', 'Spotify', '/search'), ('media', 'TuneInWeb', '/'),
+                                              ('media', '13', '/'), ('browser', 'Spotify', '/'),
+                                              ('media', 'Spotify', '/spotify/login')])
+def test_resume_leaves_non_music_views_hidden_sources_and_navigation_alone(view, source, path):
+    display = MediaDisplay()
+    display.values.update(GUI_activeAppView=view, GUI_currentMusicURL=MediaResume.ROOT + path,
+                          MEDIA_lastBrowsingSourceType=source, MEDIAGUI_visibleSources='[13,Spotify]')
+    ui, resume = DisplayWriter(display), MediaResume()
+    assert resume.poll(ui, 0) is None
+    assert resume.poll(ui, 2) is None
 
 
 def test_media_network_clears_online_state_after_connectivity_is_lost():

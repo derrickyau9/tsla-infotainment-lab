@@ -159,6 +159,7 @@ class CameraFeed:
 
     def run(self):
         unavailable = False
+        idle_pattern = os.environ.get('TESLA_IDLE_PATTERN') == '1'
         try:
             while not self.stopping:
                 started = time.monotonic()
@@ -204,7 +205,12 @@ class CameraFeed:
                         'frames': self.frames, 'frame_at': self.frame_at, 'updated_at': now})
                 if config['mode'] != 'video' or phase != 'live':
                     speed = max(1, self.replay.rate) if self.replay else 1
-                    time.sleep(max(.001, 1 / (FPS * speed) - (time.monotonic() - started)))
+                    fps = FPS * speed
+                    if idle_pattern and config['mode'] == 'pattern':
+                        consumer = load_json(self.state / 'camera-consumer.json', {})
+                        if now - consumer.get('updated_at', 0) >= 3:
+                            fps = 4
+                    time.sleep(max(.001, 1 / fps - (time.monotonic() - started)))
         finally:
             self.stop_decoder()
             atomic_json(self.state / 'camera-status.json', {'phase': 'stopped', 'updated_at': time.time()})

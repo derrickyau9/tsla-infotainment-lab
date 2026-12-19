@@ -1,5 +1,25 @@
 # Windows 窗口不显示 / Missing windows on Windows
 
+## INFOZ 固件中控的多点触控
+
+在 Windows 的“固件中控”窗口里直接触摸画面。2026.44.25 Cybertruck
+使用 Xvfb 时可接收最多 10 个同时按下的触点。用两指在车模上分开或合拢可测试缩放。
+网页能否缩放或旋转取决于网页自身的手势设置。触控板和鼠标仍可点击、拖动和滚动。
+
+触点必须从画面内开始。窗口失去焦点或重新连接时，进行中的手势会取消。
+如遇启动后仍只能单指操作，确认固件会话和中控窗口都已加载更新。
+在 Lab 会话的 `center.log` 中查找 `Lab touchscreen attached`。
+双指操作时应能看到两个不同的 `TouchEvent` 编号。
+
+## INFOZ touchscreen input
+
+The Windows Firmware Center viewer accepts up to ten simultaneous contacts
+on the 2026.44.25 Cybertruck Xvfb profile. Spread or pinch two fingers over
+the vehicle visualization to test zoom. Chromium pages handle gestures
+according to their own touch policies. The mouse and touchpad retain their
+pointer and scroll controls. Start gestures inside the image. Switching away
+or disconnecting cancels active touches.
+
 ## 中文
 
 Windows 原生控制面板与 WSL 中的固件窗口使用不同的显示链路。控制面板能打开，并不代表中控和仪表窗口也能显示。首次启动时，控制面板会放到 Qt 主屏幕的可用区域内；再次打开已有面板会保留手动移动的位置。

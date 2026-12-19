@@ -6,6 +6,7 @@ does not contain an ECU, radio, account, charging-station, or vehicle transport.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import datetime
 import math
 
 DOOR_FLAGS = ('DriverFront', 'PassengerFront', 'DriverRear', 'PassengerRear', 'TrunkFront', 'TrunkRear')
@@ -358,7 +359,78 @@ def equivalent(left, right) -> bool:
     return left == right
 
 
-MEDIA_NETWORK_SERVICES = ('com.tesla.SpotifyServer', 'com.tesla.ChromiumAdapterService')
+SPOTIFY_SERVER = 'com.tesla.SpotifyServer'
+MEDIA_ADAPTER = 'com.tesla.ChromiumAdapterService'
+MEDIA_NETWORK_SERVICES = (SPOTIFY_SERVER, MEDIA_ADAPTER)
+
+
+def sync_media_browser(center, services):
+    """Exchange only live browser and service state on the lab's private bus.
+
+    QtCar waits for the adapter's WebSocket before showing ChromiumApp.
+    Conversely the adapter needs QtCar's actual source, theme and connectivity.
+    Keep account, entitlement, playback and login data out of this exchange.
+    """
+    adapter = services.get(MEDIA_ADAPTER)
+    spotify = services.get(SPOTIFY_SERVER)
+    ui = center.read_many(('GUI_canUseInternet', 'GUI_dayMode', 'GUI_language',
+                           'MEDIAGUI_visibleSources', 'MEDIA_lastBrowsingSourceType',
+                           'GUI_audioReady'))
+    incoming = {}
+    if adapter:
+        settings = {name: value for name, (ok, value) in ui.items()
+                    if ok and value is not None and name != 'GUI_audioReady'}
+        adapter.apply({'display': settings}, verify_cached=True)
+        ok, connected = adapter.read('MUSIC_websocketConnected')
+        if ok and isinstance(connected, bool):
+            incoming['MUSIC_websocketConnected'] = connected
+    if spotify:
+        ok, ready = ui['GUI_audioReady']
+        if ok and isinstance(ready, bool):
+            spotify.apply({'display': {'GUI_audioReady': ready}}, verify_cached=True)
+        status = spotify.read_many(('SPOTIFY_sdkHasConnectivity', 'SPOTIFY_sdkConnectedToSpotify',
+                                    'SPOTIFY_serverIsUp'))
+        for name, (ok, value) in status.items():
+            if ok and value is not None:
+                incoming[name] = value
+    _, details = center.apply({'media': incoming}, verify_cached=True)
+    accepted = details['media']
+    connected = (incoming.get('MUSIC_websocketConnected') is True
+                 and accepted.get('MUSIC_websocketConnected') == 'accepted')
+    return {'connected': connected, 'signals': accepted}
+
+
+class MediaResume:
+    """Restore a visible INFOZ music panel once if startup left it at /."""
+
+    WEB_SOURCES = frozenset(('AppleMusic', 'Spotify', 'ApplePodcasts', 'Audible', 'AmazonMusic',
+                             'YouTubeMusic', 'TuneInWeb', 'SiriusXMWeb', 'Caraoke', 'TidalWeb'))
+    ROOT = 'http://firmware-media.vn.teslamotors.com:9000'
+
+    def __init__(self):
+        self.pending = None
+        self.done = False
+
+    def poll(self, center, now):
+        if self.done:
+            return None
+        values = center.read_many(('GUI_activeAppView', 'GUI_currentMusicURL',
+                                   'MEDIA_lastBrowsingSourceType', 'MEDIAGUI_visibleSources'))
+        view, url, source, visible = (value for ok, value in values.values())
+        if url and url not in (self.ROOT, self.ROOT + '/'):
+            # A real page (including search or a sign-in page) owns navigation.
+            self.done = True
+            return None
+        if (not url or source not in self.WEB_SOURCES or source not in (visible or ())
+                or view not in ('media', source.lower())):
+            self.pending = None
+            return None
+        if not self.pending or self.pending[0] != source:
+            self.pending = (source, now)
+        elif now - self.pending[1] >= 1.5:
+            self.done = True
+            return source.lower()
+        return None
 
 
 def media_network_values(snapshot):
@@ -465,6 +537,21 @@ class DisplayWriter:
         self.supported[name] = bool(ok)
         if not ok:
             return False, None
+        if name == 'SPOTIFY_serverIsUp':
+            # Qt reads a QDateTime as TextDate, but accepts ISODate on write.
+            # Keep the server's actual start time, including across restarts.
+            try:
+                return True, datetime.strptime(str(raw), '%a %b %d %H:%M:%S %Y').isoformat()
+            except ValueError:
+                return True, None
+        if name == 'MEDIAGUI_visibleSources':
+            text = str(raw)
+            if not (text.startswith('[') and text.endswith(']')):
+                return True, None
+            return True, tuple(item.strip() for item in text[1:-1].split(',') if item.strip())
+        if name == 'MEDIA_lastBrowsingSourceType':
+            # Source IDs can be numeric strings as well as names like TuneInWeb.
+            return True, None if raw == '<invalid>' else str(raw)
         if name == 'VAPI_doorState':
             return True, decode_door_mask(str(raw))
         if name == 'VAPI_vehicleDirection' and str(raw) in ('Forwards', 'Backwards'):

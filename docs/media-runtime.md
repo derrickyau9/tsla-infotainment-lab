@@ -4,6 +4,26 @@ The native music card uses a dedicated ChromiumApp browser, the supplied media
 web app, ChromiumAdapter and SpotifyServer. Ordinary Browser/Card rendering can
 work while this separate path is unavailable.
 
+## INFOZ media browser on the desktop
+
+On the 2026.44.25 Cybertruck profile the browser can load its local page and
+connect to ChromiumAdapter while QtCar still shows a spinner. The local
+simulator reads the adapter's actual WebSocket state and SpotifyServer's
+startup time and connectivity over the private display bus. It also passes
+the center display's theme, language, network and source selection to the
+media services. The desktop checks the values by reading them back. The
+`vehicle_services.media_browser.connected` flag describes this connection
+only. Native transport warnings remain visible. No account data is relayed.
+
+If a visible music panel is still at the local root 1.5 seconds after
+connection, the lab asks QtCar once to reopen its selected, visible web
+source. This leaves search, login and other apps alone. To check rendering,
+open TuneIn and select Music. The category should load inside the center
+display. Some services require a separate login or a vehicle-side service.
+If the mini player is still waiting after web audio starts, use **Pause**
+under the simulator's steering-wheel buttons. It checks for an active web
+stream after the normal pause request.
+
 The earlier project research identified two relevant components: the media
 browser's secure-context declaration and compiled AppArmor policies. Both were
 checked against the locally supplied MCU2 image, rather than assuming the older

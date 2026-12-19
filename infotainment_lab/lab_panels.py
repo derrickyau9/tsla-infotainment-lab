@@ -76,7 +76,13 @@ class BrowserPanel(Panel):
                                           '音频输出暂不可用，请检查电脑的声音输出。'))
         self.audio_health.setToolTip(audio.get('detail', ''))
         self.media_health.setVisible(live and media not in (None, 'disabled'))
-        if media == 'peer-profile-rejected':
+        if (live and media == 'peer-profile-rejected' and
+                session.get('vehicle_services', {}).get('media_browser', {}).get('connected') is True):
+            self.media_health.setText(self.tr2(
+                'The media web app is connected. Native media services failed the security profile check. '
+                'Some sign-in and playback features may be unavailable.',
+                '媒体网页已连接。原生媒体服务的安全配置未通过检查，部分登录和播放功能可能不可用。'))
+        elif media == 'peer-profile-rejected':
             self.media_health.setText(self.tr2(
                 'Spotify is unavailable: the firmware rejected the media process security profile. This environment needs a compatible native service sandbox.',
                 'Spotify 暂不可用：固件拒绝了媒体进程的安全配置，需要兼容的原生服务隔离环境。'))

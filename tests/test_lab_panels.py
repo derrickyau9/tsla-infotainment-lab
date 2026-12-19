@@ -111,6 +111,36 @@ def test_browser_panel_reports_native_media_rejection_without_disabling_browser(
                          'media': {'state': 'peer-profile-rejected'}})
     assert all(button.isEnabled() for button in panel.buttons)
     assert 'security profile' in panel.media_health.text()
+    assert 'Spotify is unavailable' in panel.media_health.text()
+
+
+@pytest.mark.parametrize('phase', ['running', 'degraded'])
+def test_browser_panel_distinguishes_media_connection_from_native_rejection(window, phase):
+    session = {'phase': phase, 'components': {'chromium': 'running'},
+               'media': {'state': 'peer-profile-rejected'},
+               'vehicle_services': {'media_browser': {'connected': True}}}
+    panel = window.browser_panel
+    panel.update_status(session)
+    assert not panel.media_health.isHidden()
+    assert 'media web app is connected' in panel.media_health.text()
+    assert 'security profile' in panel.media_health.text()
+    assert all(button.isEnabled() for button in panel.buttons)
+    panel.update_status(session | {'media': {'state': 'waiting-services'}})
+    assert 'Starting native music services' in panel.media_health.text()
+    panel.update_status(session | {'phase': 'stopped'})
+    assert panel.media_health.isHidden()
+    assert 'media web app is connected' not in panel.media_health.text()
+    window.change_language(1)
+    window.browser_panel.update_status(session)
+    assert '媒体网页已连接。原生媒体服务的安全配置未通过检查' in window.browser_panel.media_health.text()
+
+
+@pytest.mark.parametrize('connected', [False, 'true', 1])
+def test_browser_panel_requires_confirmed_media_connection(window, connected):
+    panel = window.browser_panel
+    panel.update_status({'phase': 'running', 'media': {'state': 'peer-profile-rejected'},
+                         'vehicle_services': {'media_browser': {'connected': connected}}})
+    assert 'Spotify is unavailable' in panel.media_health.text()
 
 
 def test_audio_failure_is_visible_without_disabling_browser_controls(window):

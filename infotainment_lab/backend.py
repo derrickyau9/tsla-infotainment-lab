@@ -28,14 +28,15 @@ from simulation import Simulation
 from camera_source import source_config, camera_health, FRAME_BYTES, WIDTH, HEIGHT
 from browser import MODES, browser_url, media_health
 from replay import replay_request, manual_takeover, controls_lock
-from vehicle_services import VehicleServices, CAPABILITIES
+from vehicle_services import VehicleServices, CAPABILITIES, MEDIA_ADAPTER, MediaResume
 from host_graphics import selection as graphics_selection
 
 DATA = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "tsla-infotainment-lab"
 UNIT = "tsla-infotainment-lab.service"
 PACKAGES = ["squashfs-tools", "squashfuse", "fuse3", "gcc", "binutils", "libx11-dev", "python3-dbus", "python3-gi",
             "dbus-x11", "dbus-user-session", "libpam-systemd", "systemd-sysv", "procps",
-            "xserver-xephyr", "x11-utils", "xdotool", "mesa-utils", "pulseaudio-utils",
+            "xserver-xephyr", "xvfb", "libxext-dev", "libxdamage-dev", "libturbojpeg0-dev",
+            "x11-utils", "xdotool", "mesa-utils", "pulseaudio-utils",
             "alsa-utils", "libasound2-plugins", "libnss3", "libgbm1", "libatk-bridge2.0-0", "pkexec", "fonts-noto-cjk",
             "libxkbcommon-x11-0", "libxcb-cursor0", "libegl1", "libgl1", "libglx-mesa0", "python3-pil", "ffmpeg",
             "apparmor", "apparmor-utils", "gstreamer1.0-tools", "gstreamer1.0-alsa", "gstreamer1.0-plugins-base",
@@ -175,7 +176,8 @@ def verify_builds(root: Path, profile: dict):
                 header = stream.read(20)
             if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
                 raise ValueError(f"{name} requires a different architecture; this launch profile needs x86_64 ELF.")
-            continue
+            if not profile.get(key):
+                continue
         notes = run(["readelf", "-n", executable]).stdout
         if profile[key] not in notes:
             raise ValueError(f"{name} does not match the tested build. A new compatibility profile is required.")
@@ -265,7 +267,7 @@ def start(identifier: str, map_id: str | None, browser: bool, cluster: bool):
     runtime = DATA / "engine"
     stage_runtime(runtime)
     config = {"firmware": str(root), "single_display": bool(profile.get("single_display")), "firmware_version": item["version"], "firmware_id": identifier, "map_id": map_id, "state": str(session), "profile": profile["id"],
-              "browser": browser, "cluster": cluster, "maps": maps,
+              "browser": browser, "cluster": cluster, "maps": maps, "center": profile.get("center", {}),
               "display": os.environ.get("DISPLAY", ":0"), "pulse": os.environ.get("PULSE_SERVER", ""),
               "wsl": "microsoft" in platform.release().lower()}
     atomic_json(session / "config.json", config)
@@ -336,11 +338,17 @@ def open_browser(mode, url=None):
     address = (DATA / 'session/dbus-address').read_text().strip()
     bus = dbus.bus.BusConnection(address)
     center = dbus.Interface(bus.get_object('com.tesla.CenterDisplayDbus', '/CenterDisplayDbus'), 'com.tesla.CenterDisplayDbus')
-    target = browser_url(url) if url else load_json(DATA / 'session/browser-page.json', {}).get('url')
-    if not target: raise RuntimeError('The local browser page is still starting.')
     if mode == 'theater':
-        center.startApp('browser', 'theater', '', signature='sss', timeout=5)
+        if config.get('center', {}).get('target') == 'INFOZ':
+            # The simulated display exposes a direct catalog launcher on its
+            # private bus. startApp requires an already visible browser.
+            if not center.launchAppFromMobile('theater', timeout=5):
+                raise RuntimeError('The center display declined to open Theater.')
+        else:
+            center.startApp('browser', 'theater', '', signature='sss', timeout=5)
     else:
+        target = browser_url(url) if url else load_json(DATA / 'session/browser-page.json', {}).get('url')
+        if not target: raise RuntimeError('The local browser page is still starting.')
         center.openUrl(target, timeout=5)
         center.maximizeAppWindow('browser', mode != 'card', timeout=5)
     focus_display('center')
@@ -355,7 +363,23 @@ def steering_button(action):
     center = dbus.Interface(bus.get_object('com.tesla.CenterDisplay', '/CenterDisplayDbus'), 'com.tesla.CenterDisplayDbus')
     cluster = (dbus.Interface(bus.get_object('com.tesla.ClusterDisplay', '/ClusterDisplayDbus'),
                               'com.tesla.ClusterDisplayDbus') if config.get('cluster') else None)
-    return execute(action, center, cluster, vehicle_services_state, set_vehicle_services)
+    result = execute(action, center, cluster, vehicle_services_state, set_vehicle_services)
+    if action == 'pause' and config.get('browser') and config.get('center', {}).get('target') == 'INFOZ':
+        # QtCar can acknowledge pauseMedia but skip it while its playback
+        # controller is asleep. Only follow up on an actively playing web stream.
+        time.sleep(.2)
+        if bus.name_has_owner(MEDIA_ADAPTER):
+            def read(service, name):
+                values = dbus.Interface(bus.get_object(service, '/LocalDataValue'), 'com.tesla.LocalDataValue')
+                ok, value = values.DataGetValueRequest(name, timeout=1)
+                return str(value) if ok else None
+
+            source = read('com.tesla.CenterDisplay', 'MEDIA_lastPlayingSourceType')
+            if source in MediaResume.WEB_SOURCES and read(MEDIA_ADAPTER, 'MUSIC_playbackState') == 'playing':
+                adapter = dbus.Interface(bus.get_object(MEDIA_ADAPTER, '/ChromiumAdapterDbus'),
+                                         'com.tesla.ChromiumAdapterDbus')
+                adapter.togglePause(source, True, 'lab-pause', timeout=1)
+    return result
 
 
 def camera_preview():
@@ -407,6 +431,8 @@ def focus_display(name):
     if config.get('display_backend') == 'provided':
         # The host raises the owning QEMU window; no Xephyr window exists here.
         return {'display': name, 'guest': True}
+    if config.get('display_backend') == 'xvfb':
+        return {'display': name, 'native_viewer': True}
     title = 'Infotainment Lab | ' + ('Center' if name == 'center' else 'Instruments')
     env = dict(os.environ, DISPLAY=config['display'])
     matches = run(['xdotool', 'search', '--onlyvisible', '--name', '^' + re.escape(title)], env=env, check=False).stdout.split()

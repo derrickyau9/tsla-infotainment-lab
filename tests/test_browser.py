@@ -69,3 +69,87 @@ def test_media_window_uses_its_own_profile_and_only_maps_local_firmware_services
     assert f'--policy-config-dir={tmp_path / "fw/etc/chromium/policies/chromium-app"}' in args
     normal = browser_arguments(tmp_path / 'fw', tmp_path / 'state', tmp_path / 'runtime', 'browser')
     assert not any('treat-insecure-origin' in value for value in normal)
+
+
+@pytest.mark.parametrize('mode, service, title, instance, policy', [
+    ('browser', 'Chromium', 'Chromium', 'chromium', 'chromium'),
+    ('card', 'ChromiumCard', 'ChromiumCard', 'chromium-card', 'chromium-card'),
+    ('theater', 'ChromiumFullscreen', 'Theater', 'chromium-fullscreen', 'chromium-fullscreen'),
+    ('media', 'ChromiumApp', 'ChromiumApp', 'ChromiumApp', 'chromium-app'),
+])
+def test_infoz_browser_windows_and_policies(tmp_path, monkeypatch, mode, service, title, instance, policy):
+    firmware = tmp_path / 'fw'
+    bundled = firmware / 'etc/chromium/policies' / policy
+    live = tmp_path / 'run/chromium/policies'
+    bundled.mkdir(parents=True)
+    (live / policy).mkdir(parents=True)
+    # Exercise both policy roots without reading the host's live browser settings.
+    monkeypatch.setattr('infotainment_lab.browser.Path',
+                        lambda path: live if path == '/run/chromium/policies' else Path(path))
+    paths = firmware, tmp_path / 'state', tmp_path / 'runtime'
+    options = dict(canvas='2560x1440', version='2026.44.25')
+    args = (media_browser_arguments(*paths, **options) if mode == 'media' else
+            browser_arguments(*paths, mode, **options))
+    assert '--window-size=2560,1440' in args
+    assert f'--class=TeslaMCU2-{mode}' in args  # The input adapter matches this prefix.
+    assert f'--window-title={title}' in args
+    assert f'--app-window-name={instance}' in args
+    assert f'--keyboard-app-name={instance}' in args
+    assert f'--tesla-dbus-service-name=com.tesla.{service}' in args
+    assert f'--tesla-dbus-object-path=/{service}' in args
+    assert '--tesla-dbus-observe-loading' in args
+    assert [a for a in args if a.startswith('--policy-config-dir=')] == [
+        f'--policy-config-dir={bundled},{live / policy}']
+    for flag in ('--tesla-dbus-observe-navigation', '--disable-location-bar',
+                 '--disable-status-bubble', '--disable-toolbar', '--disable-tab-strip'):
+        assert (flag in args) == (mode in ('theater', 'media'))
+    suffix = {'theater': 'Tesla', 'media': 'TeslaMusic'}.get(mode)
+    assert [a for a in args if a.startswith('--user-agent-suffix=')] == (
+        [f'--user-agent-suffix= {suffix}/2026.44.25'] if suffix else [])
+
+
+def test_live_policy_symlink_is_ignored(tmp_path, monkeypatch):
+    bundled = tmp_path / 'etc/chromium/policies/chromium-card'
+    bundled.mkdir(parents=True)
+    live = tmp_path / 'policies'
+    live.mkdir()
+    try:
+        (live / 'chromium-card').symlink_to(bundled, target_is_directory=True)
+    except OSError:
+        pytest.skip('Directory symlinks are unavailable on this host.')
+    monkeypatch.setattr('infotainment_lab.browser.Path',
+                        lambda path: live if path == '/run/chromium/policies' else Path(path))
+    args = browser_arguments(tmp_path, tmp_path, tmp_path, 'card')
+    assert [a for a in args if a.startswith('--policy-config-dir=')] == [
+        f'--policy-config-dir={bundled}']
+
+
+@pytest.mark.parametrize('release, expected', [
+    ('develop-2026.44.25-122631-a4c954a840\n', 'develop-2026.44.25-122631-a4c954a840'),
+    ('invalid release\n', '2026.44.25'),
+    ('', '2026.44.25'),
+])
+def test_media_version_uses_valid_product_release_only(tmp_path, release, expected):
+    (tmp_path / 'etc').mkdir()
+    (tmp_path / 'etc/product-release').write_text(release, encoding='ascii')
+    args = media_browser_arguments(tmp_path, tmp_path, tmp_path, version='2026.44.25')
+    assert f'--user-agent-suffix= TeslaMusic/{expected}' in args
+
+
+@pytest.mark.parametrize('canvas', ['0x1440', '2560,1440', '2560x1440 --extra', ''])
+def test_browser_rejects_invalid_canvas(tmp_path, canvas):
+    with pytest.raises(ValueError, match='canvas'):
+        browser_arguments(tmp_path, tmp_path, tmp_path, 'browser', canvas=canvas)
+
+
+@pytest.mark.parametrize('infoz_ct, platform, chassis', [
+    (True, 'amd', 'ct'), (False, 'intel', 'mx'),
+])
+def test_media_server_platform_matches_firmware(tmp_path, infoz_ct, platform, chassis):
+    help_text = ('Usage:\n  -bind string\n  -port int\n  -dir string\n  -firmware_version string\n'
+                 '  -platform_type string\n  -chassis_type string\n')
+    args = media_server_arguments(tmp_path, '2026.44.25', help_text, infoz_ct=infoz_ct)
+    assert f'-platform_type={platform}' in args
+    assert f'-chassis_type={chassis}' in args
+    assert '-firmware_version=2026.44.25' in args
+    assert '-bind=127.0.0.1' in args

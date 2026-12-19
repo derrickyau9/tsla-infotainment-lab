@@ -265,7 +265,7 @@ class MainWindow(QMainWindow):
         rail.setSpacing(4)
         self.tool_buttons = {}
         for name, symbol, en, zh, callback in (
-            ('center', 'screen', 'Center', '中控', lambda: self.bridge.call('focus', '--display', 'center')),
+            ('center', 'screen', 'Center', '中控', self.open_center),
             ('cluster', 'cluster', 'Cluster', '仪表', lambda: self.bridge.call('focus', '--display', 'cluster')),
             ('restart', 'restart', 'Restart', '重启', lambda: self.operation('restart')),
             ('capture', 'camera', 'Capture', '截图', lambda: self.bridge.call('capture'))):
@@ -322,6 +322,16 @@ class MainWindow(QMainWindow):
         self.settings.setValue(prefix + 'cluster', self.cluster_box.isChecked())
         self.settings.setValue(prefix + 'browser', self.browser_box.isChecked())
         self.settings.setValue(prefix + 'map', self.maps_box.currentData() or '')
+
+    def open_center(self):
+        if os.name != 'nt' or self.bridge.engine != 'native':
+            return self.bridge.call('focus', '--display', 'center')
+        from PySide6.QtCore import QProcess
+        args = [] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve().parent.parent / 'run_app.py')]
+        args += ['--center', '--language', 'zh' if self.zh else 'en']
+        started, _ = QProcess.startDetached(sys.executable, args)
+        if not started:
+            self.show_message(self.tr2('Could not open the center display.', '无法打开中控窗口。'), True)
 
     def refresh_preview(self):
         if self.current_page == 0 and not self.busy and self.session.get('phase') in ('running', 'degraded'):
@@ -445,7 +455,7 @@ class MainWindow(QMainWindow):
         actions = QGridLayout()
         actions.addWidget(self.button("Test pattern", "测试画面", self.show_pattern), 0, 0)
         actions.addWidget(self.button("Open video…", "打开视频…", self.open_video), 0, 1)
-        actions.addWidget(self.button("Center display", "打开中控", lambda: self.bridge.call('focus', '--display', 'center')), 0, 2)
+        actions.addWidget(self.button("Center display", "打开中控", self.open_center), 0, 2)
         actions.addWidget(self.button("Separate preview", "独立预览窗口", self.float_camera), 1, 0)
         actions.addWidget(self.button("Stop feed", "停止输入", lambda: self.bridge.call('camera', '--source', 'off')), 1, 1)
         layout.addLayout(actions)
@@ -752,6 +762,8 @@ class MainWindow(QMainWindow):
             self.bridge.call('status')
         elif action in ('replay', 'vehicle-services', 'browser', 'steering'):
             if action == 'replay' and data.get('action') == 'play': self.manual_override = False
+            if action == 'browser' and os.name == 'nt' and self.bridge.engine == 'native':
+                self.open_center()
             if action == 'steering':
                 self.show_message(data.get('warning') or self.tr2('Steering-wheel command sent.', '已发送方向盘按钮指令。'))
             self.bridge.call('status')
@@ -1065,6 +1077,7 @@ def main():
     parser = argparse.ArgumentParser(description="Infotainment Lab native desktop application")
     parser.add_argument("files", nargs="*")
     parser.add_argument("--language", choices=("en", "zh"))
+    parser.add_argument("--center", action="store_true", help="Open the interactive Windows center display")
     parser.add_argument("--page", type=int, choices=range(7), default=0)
     parser.add_argument("--screenshot", help="Save this application's rendered window for documentation")
     parser.add_argument("--quit-after", type=int, default=0, help="Exit after N seconds for packaging smoke tests")
@@ -1082,6 +1095,11 @@ def main():
     app.setWindowIcon(icon('devices', colors()['primary']))
     app.setStyle("Fusion")
     apply_theme(app)
+    if args.center:
+        from .center_window import run_center
+        settings = QSettings("InfotainmentLab", "Desktop")
+        return run_center(app, str(settings.value('distro', 'Debian')),
+                          (args.language or settings.value('language', 'en')) == 'zh')
     instance = None
     if not args.screenshot and not args.quit_after:
         instance = DesktopInstance(app)

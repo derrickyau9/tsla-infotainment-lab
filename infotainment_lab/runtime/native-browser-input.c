@@ -16,6 +16,18 @@ static Target targets[128];
 static Target *active_target;
 static Target *keyboard_target;
 static struct { Target *target; XKeyEvent event; } held_keys[256];
+/* The center input adapter is optional on older desktop sessions. Each
+ * Chromium process has a separate touch sequence, independent of the mouse. */
+extern bool lab_touch_position(int,int *,int *) __attribute__((weak));
+extern void lab_send_browser_touch(int,int,const int *) __attribute__((weak));
+enum { TOUCH_SLOTS=10, BROWSER_MODES=4 };
+typedef struct {
+    Target *owner;
+    double origin_x,origin_y,kx,ky;
+    unsigned bound,sent;
+    int last[TOUCH_SLOTS*2];
+} TouchStream;
+static TouchStream streams[BROWSER_MODES];
 typedef bool (*NativeEventFilter)(void *);
 static NativeEventFilter previous_filter;
 static bool dispatcher_installed;
@@ -87,6 +99,81 @@ static double car_scale(void) {
     if (!scale) scale=dlsym(RTLD_DEFAULT,"_ZN13DisplayDevice11windowScaleE");
     return scale && *scale>.1 && *scale<4 ? *scale : 1;
 }
+static int browser_mode(Target *t) {
+    static const char *const classes[BROWSER_MODES]={
+        "TeslaMCU2-browser","TeslaMCU2-card","TeslaMCU2-theater","TeslaMCU2-media"
+    };
+    XClassHint hint={0};
+    int mode=-1;
+    if (!XGetClassHint(t->display,t->window,&hint)) return -1;
+    for (int i=0;hint.res_class && i<BROWSER_MODES;i++)
+        if (strcmp(hint.res_class,classes[i])==0) mode=i;
+    if (hint.res_name) XFree(hint.res_name);
+    if (hint.res_class) XFree(hint.res_class);
+    return mode;
+}
+static bool desktop_touch(int id,int *x,int *y) {
+    return id>=0 && id<TOUCH_SLOTS && lab_touch_position && lab_touch_position(id,x,y);
+}
+static void cancel_stream(int mode) {
+    TouchStream *s=&streams[mode];
+    if (s->sent && lab_send_browser_touch) lab_send_browser_touch(mode,-1,s->last);
+    *s=(TouchStream){0};
+}
+static void cancel_target(Target *t) {
+    for (int mode=0;mode<BROWSER_MODES;mode++)
+        if (streams[mode].owner==t) cancel_stream(mode);
+}
+static void bind_touch(Target *t,int id,Point point,int rx,int ry) {
+    int mode=browser_mode(t);
+    if (mode<0 || !lab_send_browser_touch) return;
+    TouchStream *s=&streams[mode];
+    if (s->owner && s->owner!=t) cancel_stream(mode);
+    if (!s->owner) {
+        XWindowAttributes a;
+        if (!keyboard_visible(t) || !XGetWindowAttributes(t->display,t->window,&a)) return;
+        /* QtCar gives us the first contact relative to the browser in
+         * canvas units. The entire gesture shares that transform, even
+         * after the first finger lifts or another panel receives a tap. */
+        s->owner=t;
+        s->kx=a.width/(double)(t->rect.x2-t->rect.x1+1);
+        s->ky=a.height/(double)(t->rect.y2-t->rect.y1+1);
+        s->origin_x=rx-point.x*car_scale();
+        s->origin_y=ry-point.y*car_scale();
+        install_dispatcher_filter();
+        if (keyboard_target!=t) clear_keyboard(keyboard_target,false);
+        keyboard_target=t;
+        t->x=(int)((rx-s->origin_x)*s->kx+.5);
+        t->y=(int)((ry-s->origin_y)*s->ky+.5);
+    }
+    for (int i=0;i<BROWSER_MODES;i++) streams[i].bound&=~(1u<<id);
+    s->bound|=1u<<id;
+}
+/* Called after QtCar has hit-tested all contacts. Send one coherent frame
+ * per browser, including unchanged fingers when another contact moves. */
+void lab_browser_touch_frame(unsigned active_mask,bool cancel) {
+    for (int mode=0;mode<BROWSER_MODES;mode++) {
+        TouchStream *s=&streams[mode];
+        if (!s->owner) continue;
+        if (cancel || !s->owner->window) { cancel_stream(mode); continue; }
+        s->bound&=active_mask;
+        int xy[TOUCH_SLOTS*2]={0};
+        for (int id=0;id<TOUCH_SLOTS;id++) {
+            if (!(s->bound & (1u<<id))) continue;
+            int x,y;
+            if (!desktop_touch(id,&x,&y)) { cancel_stream(mode); break; }
+            xy[2*id]=(int)((x-s->origin_x)*s->kx+.5);
+            xy[2*id+1]=(int)((y-s->origin_y)*s->ky+.5);
+        }
+        if (!s->owner) continue;
+        if (s->bound!=s->sent || memcmp(xy,s->last,sizeof(xy))) {
+            lab_send_browser_touch(mode,(int)s->bound,xy);
+            s->sent=s->bound;
+            memcpy(s->last,xy,sizeof(xy));
+        }
+        if (!s->bound) *s=(TouchStream){0};
+    }
+}
 static void logical_size(Display *d,Window w,unsigned *width,unsigned *height) {
     XClassHint hint={0};
     if (resizing || !XGetClassHint(d,w,&hint)) return;
@@ -133,7 +220,15 @@ bool matches(void *self,Window window,Display *display) {
     bool result=next(self,window,display);
     if (result) {
         Target *t=target(self);
-        if (t) { t->window=window; t->display=display; }
+        if (t) {
+            if (t->window && (t->window!=window || t->display!=display)) {
+                cancel_target(t);
+                clear_keyboard(t,true);
+                t->down=false;
+                if (active_target==t) active_target=NULL;
+            }
+            t->window=window; t->display=display;
+        }
     }
     return result;
 }
@@ -144,9 +239,12 @@ void setrect(void *self,Rect rect) {
     if (!next) next=dlsym(RTLD_NEXT,"_ZN23ExternalDirectTouchView13setWindowRectE5QRect");
     Target *t=target(self);
     if (t) {
-        if (memcmp(&t->rect,&rect,sizeof(rect)) && active_target==t) {
-            finish_drag(t);
-            active_target=NULL;
+        if (memcmp(&t->rect,&rect,sizeof(rect))) {
+            cancel_target(t);
+            if (active_target==t) {
+                finish_drag(t);
+                active_target=NULL;
+            }
         }
         t->rect=rect;
         if (keyboard_target==t && !keyboard_visible(t)) clear_keyboard(t,false);
@@ -192,6 +290,11 @@ void touched(void *self,int id,Point point) {
     next(self,id,point);
     Target *t=target(self);
     if (!t || !t->window) return;
+    int tx,ty;
+    if (desktop_touch(id,&tx,&ty)) {
+        bind_touch(t,id,point,tx,ty);
+        return;
+    }
     install_dispatcher_filter();
     if (keyboard_target!=t) clear_keyboard(keyboard_target,false);
     if (keyboard_visible(t)) keyboard_target=t;
@@ -222,6 +325,12 @@ void released(void *self,int id) {
     if (!next) next=dlsym(RTLD_NEXT,"_ZN23ExternalDirectTouchView8releasedEi");
     next(self,id);
     Target *t=target(self);
+    int tx,ty;
+    if (desktop_touch(id,&tx,&ty)) {
+        for (int i=0;i<BROWSER_MODES;i++)
+            if (streams[i].owner==t) streams[i].bound&=~(1u<<id);
+        return;
+    }
     finish_drag(t);
 }
 
@@ -231,6 +340,8 @@ void dragged(void *self,int id,Point delta) {
     static void (*next)(void*,int,Point);
     if (!next) next=dlsym(RTLD_NEXT,"_ZN23ExternalDirectTouchView7draggedEi5QSize");
     next(self,id,delta);
+    int tx,ty;
+    if (desktop_touch(id,&tx,&ty)) return;
     Target *t=target(self);
     if (!t || !t->down || !t->window || t->kx<=0 || t->ky<=0) return;
     Window root,child; int rx,ry,wx,wy; unsigned mask;
@@ -242,6 +353,7 @@ static int forward_xevent(XEvent *event) {
     if (event && (event->type==DestroyNotify || event->type==UnmapNotify)) {
         Window window=event->type==DestroyNotify?event->xdestroywindow.window:event->xunmap.window;
         for (int i=0;i<128;i++) if (targets[i].window==window) {
+            cancel_target(&targets[i]);
             clear_keyboard(&targets[i],event->type==DestroyNotify);
             if (event->type==UnmapNotify) finish_drag(&targets[i]);
             targets[i].down=false;

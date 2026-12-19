@@ -6,6 +6,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 typedef void (*viz_external_display_ctor)(void *self,
                                           void *parent,
@@ -31,6 +34,13 @@ typedef int (*egl_destroy_image_khr_fn)(void *display, void *image);
 typedef void (*gl_egl_image_target_texture_2d_oes_fn)(unsigned int target,
                                                       void *image);
 
+#ifdef LAB_USE_XSHM
+#include <X11/Xlib.h>
+#include <X11/extensions/XShm.h>
+#include <sys/shm.h>
+typedef XWindowAttributes x_window_attributes;
+typedef XImage x_image;
+#else
 typedef struct _XDisplay Display;
 typedef struct _XVisual Visual;
 typedef struct _XScreen Screen;
@@ -60,6 +70,7 @@ typedef struct {
     int override_redirect;
     Screen *screen;
 } x_window_attributes;
+#endif
 
 typedef struct {
     Visual *visual;
@@ -74,6 +85,7 @@ typedef struct {
     int bits_per_rgb;
 } x_visual_info;
 
+#ifndef LAB_USE_XSHM
 typedef struct {
     int width;
     int height;
@@ -91,6 +103,7 @@ typedef struct {
     unsigned long green_mask;
     unsigned long blue_mask;
 } x_image;
+#endif
 
 typedef int (*x_get_window_attributes_fn)(Display *display,
                                           unsigned long window,
@@ -144,6 +157,10 @@ typedef void (*gl_tex_image_2d_fn)(unsigned int target,
                                    unsigned int type,
                                    const void *pixels);
 typedef void (*gl_pixel_storei_fn)(unsigned int name, int value);
+typedef void (*gl_tex_sub_image_2d_fn)(unsigned int target, int level,
+                                       int x, int y, int width, int height,
+                                       unsigned int format, unsigned int type,
+                                       const void *pixels);
 typedef unsigned int (*gl_get_error_fn)(void);
 typedef void (*gl_get_integerv_fn)(unsigned int name, int *value);
 typedef void (*gl_bind_texture_fn)(unsigned int target, unsigned int texture);
@@ -173,8 +190,10 @@ typedef void (*gl_bind_texture_fn)(unsigned int target, unsigned int texture);
 
 #define TESLA_FAKE_EGL_MAGIC 0x5445534c41474c58ULL
 #define PIXMAP_SOURCE_COUNT 16
+#ifndef LAB_USE_XSHM
 #define XYPixmap 1
 #define ZPixmap 2
+#endif
 
 static bool force_native_apviz(void) {
     const char *value = getenv("TESLA_FORCE_NATIVE_APVIZ");
@@ -242,6 +261,35 @@ static viz_external_display_ctor lookup_ctor(const char *symbol) {
 }
 
 static egl_create_image_khr_fn real_egl_create_image_khr;
+static __thread long long upload_ms, finish_ms;
+static __thread int frame_uploads, finishes;
+void glFinish(void) {
+    static void (*next)(void);
+    if (!next) next=lookup_next("glFinish");
+    long long begin=monotonic_ms();
+    next();
+    finish_ms+=monotonic_ms()-begin;
+    ++finishes;
+}
+int eglSwapBuffers(void *display, void *surface) {
+    static int (*next)(void *,void *);
+    static __thread long long start, swap_ms;
+    static __thread unsigned n;
+    if(!next) next=lookup_next("eglSwapBuffers");
+    long long t=monotonic_ms();
+    int ok=next(display, surface);
+    long long end=monotonic_ms();
+    if(!start) start=t;
+    swap_ms+=end-t;
+    ++n;
+    if(end-start>=5000) {
+        fprintf(stderr,"FrameStats %u in %lld ms, swap %.2f ms, %d uploads %.2f ms, %d finishes %.2f ms per frame\n",
+                n,end-start,(double)swap_ms/n,frame_uploads,(double)upload_ms/n,finishes,(double)finish_ms/n);
+        start=end;
+        swap_ms=finish_ms=upload_ms=n=frame_uploads=finishes=0;
+    }
+    return ok;
+}
 static egl_destroy_image_khr_fn real_egl_destroy_image_khr;
 static gl_egl_image_target_texture_2d_oes_fn
     real_gl_egl_image_target_texture_2d_oes;
@@ -271,6 +319,13 @@ struct fake_egl_image {
     unsigned int texture_id;
     long long last_upload_ms;
     bool bound;
+#ifdef LAB_USE_XSHM
+    XShmSegmentInfo segment;
+    XImage *shared_image;
+    bool shm_unavailable;
+    unsigned int storage_texture;
+    int storage_width, storage_height;
+#endif
 };
 
 static struct pixmap_source pixmap_sources[PIXMAP_SOURCE_COUNT];
@@ -337,6 +392,9 @@ struct cpu_upload_api {
     x_destroy_image_fn XDestroyImage;
     x_get_pixel_fn XGetPixel;
     gl_tex_image_2d_fn glTexImage2D;
+#ifdef LAB_USE_XSHM
+    gl_tex_sub_image_2d_fn glTexSubImage2D;
+#endif
     gl_pixel_storei_fn glPixelStorei;
     gl_get_error_fn glGetError;
     gl_get_integerv_fn glGetIntegerv;
@@ -442,6 +500,10 @@ static bool load_cpu_upload_api(void) {
     cpu.glTexImage2D =
         (gl_tex_image_2d_fn)lookup_default_or_library("libGL.so.1",
                                                       "glTexImage2D");
+#ifdef LAB_USE_XSHM
+    cpu.glTexSubImage2D = (gl_tex_sub_image_2d_fn)
+        lookup_default_or_library("libGL.so.1", "glTexSubImage2D");
+#endif
     cpu.glPixelStorei =
         (gl_pixel_storei_fn)lookup_default_or_library("libGL.so.1",
                                                       "glPixelStorei");
@@ -712,6 +774,31 @@ static unsigned long read_ximage_pixel(x_image *image, int x, int y) {
     return cpu.XGetPixel(image, x, y);
 }
 
+/* Both readback paths supply a writable copy until the GL upload returns. */
+static void bgrx_to_rgba(unsigned char *data, size_t count) {
+    size_t i = 0;
+#ifdef __SSE2__
+    const __m128i green = _mm_set1_epi32(0x0000ff00);
+    const __m128i red_blue = _mm_set1_epi32(0x00ff00ff);
+    const __m128i alpha = _mm_set1_epi32(-16777216);
+    for (; i + 4 <= count; i += 4) {
+        __m128i pixel = _mm_loadu_si128((const __m128i *)(data + 4*i));
+        __m128i swapped = _mm_or_si128(_mm_slli_epi32(pixel, 16),
+                                        _mm_srli_epi32(pixel, 16));
+        __m128i rgba = _mm_or_si128(_mm_and_si128(swapped, red_blue),
+                                    _mm_and_si128(pixel, green));
+        _mm_storeu_si128((__m128i *)(data + 4*i), _mm_or_si128(rgba, alpha));
+    }
+#endif
+    for (; i < count; ++i) {
+        unsigned char *pixel = data + 4*i;
+        unsigned char blue = pixel[0];
+        pixel[0] = pixel[2];
+        pixel[2] = blue;
+        pixel[3] = 255;
+    }
+}
+
 static unsigned int upload_rgba_texture(unsigned int target, int width,
                                         int height, const void *pixels) {
     int unpack_alignment = 4;
@@ -724,6 +811,95 @@ static unsigned int upload_rgba_texture(unsigned int target, int width,
     cpu.glPixelStorei(GL_UNPACK_ALIGNMENT, unpack_alignment);
     return error;
 }
+
+#ifdef LAB_USE_XSHM
+static void release_shared_image(struct fake_egl_image *image) {
+    if (!image->shared_image) return;
+    XShmDetach(image->display, &image->segment);
+    shmdt(image->segment.shmaddr);
+    image->shared_image->data = NULL;
+    cpu.XDestroyImage(image->shared_image);
+    image->shared_image = NULL;
+}
+
+/* The XImage holds a pointer to the segment descriptor, so keep both alive
+ * with this EGL image. Only the pixmap itself changes every frame. */
+static bool allocate_shared_image(struct fake_egl_image *image,
+                                  const XWindowAttributes *current) {
+    Display *display = image->display;
+    if (!XShmQueryExtension(display)) return false;
+    XShmSegmentInfo *segment = &image->segment;
+    XImage *frame = XShmCreateImage(display, current->visual, current->depth,
+                                    ZPixmap, NULL, segment,
+                                    current->width, current->height);
+    if (!frame) return false;
+    if (frame->bytes_per_line <= 0 ||
+        (size_t)frame->height > SIZE_MAX / (size_t)frame->bytes_per_line)
+        goto fail;
+    size_t bytes = (size_t)frame->bytes_per_line * frame->height;
+    segment->shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
+    if (segment->shmid < 0) goto fail;
+    segment->shmaddr = shmat(segment->shmid, NULL, 0);
+    if (segment->shmaddr == (char *)-1) {
+        shmctl(segment->shmid, IPC_RMID, NULL);
+        goto fail;
+    }
+    frame->data = segment->shmaddr;
+    segment->readOnly = False;
+    Bool attached = XShmAttach(display, segment);
+    /* Wait for the server's attachment before marking for removal. The
+     * segment then goes away on last detach, including an abrupt exit. */
+    XSync(display, False);
+    shmctl(segment->shmid, IPC_RMID, NULL);
+    if (!attached) {
+        shmdt(segment->shmaddr);
+        frame->data = NULL;
+        goto fail;
+    }
+    image->shared_image = frame;
+    return true;
+fail:
+    cpu.XDestroyImage(frame);
+    return false;
+}
+
+static XImage *shared_readback(struct fake_egl_image *image, Pixmap pixmap,
+                               const XWindowAttributes *current) {
+    if (image->shm_unavailable) return NULL;
+    XImage *frame = image->shared_image;
+    if (frame && (frame->width != current->width || frame->height != current->height ||
+                  frame->depth != current->depth))
+        release_shared_image(image);
+    if ((image->shared_image || allocate_shared_image(image, current)) &&
+        XShmGetImage(image->display, pixmap, image->shared_image, 0, 0, AllPlanes))
+        return image->shared_image;
+    release_shared_image(image);
+    image->shm_unavailable = true;
+    return NULL;
+}
+
+static unsigned int update_rgba_texture(struct fake_egl_image *image,
+                                         unsigned int target, int texture,
+                                         const void *pixels) {
+    if (cpu.glTexSubImage2D && texture > 0 &&
+        image->storage_texture == (unsigned int)texture &&
+        image->storage_width == image->width && image->storage_height == image->height) {
+        int alignment = 4;
+        cpu.glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+        cpu.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        cpu.glTexSubImage2D(target, 0, 0, 0, image->width, image->height,
+                            GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        unsigned int error = cpu.glGetError();
+        cpu.glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+        if (error == GL_NO_ERROR) return error;
+    }
+    unsigned int error = upload_rgba_texture(target, image->width, image->height, pixels);
+    image->storage_texture = error == GL_NO_ERROR && texture > 0 ? (unsigned int)texture : 0;
+    image->storage_width = image->width;
+    image->storage_height = image->height;
+    return error;
+}
+#endif
 
 static bool upload_fake_egl_image_cpu(unsigned int target,
                                       struct fake_egl_image *image) {
@@ -759,9 +935,15 @@ static bool upload_fake_egl_image_cpu(unsigned int target,
     if (!live_pixmap) return false;
     image->width = current.width;
     image->height = current.height;
-    ximage = cpu.XGetImage(image->display, live_pixmap, 0, 0,
-                           (unsigned int)current.width,
-                           (unsigned int)current.height, ~0UL, ZPixmap);
+    bool shared = false;
+#ifdef LAB_USE_XSHM
+    ximage = shared_readback(image, live_pixmap, &current);
+    shared = ximage != NULL;
+#endif
+    if (!shared)
+        ximage = cpu.XGetImage(image->display, live_pixmap, 0, 0,
+                               (unsigned int)current.width,
+                               (unsigned int)current.height, ~0UL, ZPixmap);
     free_pixmap(image->display, live_pixmap);
     if (ximage == NULL) {
         if (trace_native_apviz()) {
@@ -774,12 +956,6 @@ static bool upload_fake_egl_image_cpu(unsigned int target,
     }
 
     pixel_count = (size_t)image->width * (size_t)image->height;
-    pixels = calloc(pixel_count, 4U);
-    if (pixels == NULL) {
-        cpu.XDestroyImage(ximage);
-        return false;
-    }
-
     red_mask = ximage->red_mask;
     green_mask = ximage->green_mask;
     blue_mask = ximage->blue_mask;
@@ -790,22 +966,35 @@ static bool upload_fake_egl_image_cpu(unsigned int target,
         blue_mask = 0x000000ffUL;
     }
 
-    for (int y = 0; y < image->height; ++y) {
-        for (int x = 0; x < image->width; ++x) {
-            unsigned long pixel = read_ximage_pixel(ximage, x, y);
-            unsigned char *out =
-                pixels + (((size_t)y * (size_t)image->width + (size_t)x) *
-                          4U);
-            if (red_mask == 0xff0000UL && green_mask == 0xff00UL && blue_mask == 0xffUL) {
-                out[0] = (unsigned char)(pixel >> 16);
-                out[1] = (unsigned char)(pixel >> 8);
-                out[2] = (unsigned char)pixel;
-            } else {
-                out[0] = component_to_8(pixel, red_mask);
-                out[1] = component_to_8(pixel, green_mask);
-                out[2] = component_to_8(pixel, blue_mask);
+    bool bgr = red_mask == 0xff0000UL && green_mask == 0xff00UL && blue_mask == 0xffUL;
+    bool in_place = bgr && ximage->bits_per_pixel == 32 && ximage->byte_order == 0 &&
+                    ximage->xoffset == 0 && ximage->width == image->width &&
+                    ximage->height == image->height &&
+                    (size_t)ximage->bytes_per_line == (size_t)image->width * 4U;
+    if (in_place) {
+        pixels = (unsigned char *)ximage->data;
+        bgrx_to_rgba(pixels, pixel_count);
+    } else {
+        pixels = calloc(pixel_count, 4U);
+        if (pixels == NULL) {
+            if (!shared) cpu.XDestroyImage(ximage);
+            return false;
+        }
+        for (int y = 0; y < image->height; ++y) {
+            for (int x = 0; x < image->width; ++x) {
+                unsigned long pixel = read_ximage_pixel(ximage, x, y);
+                unsigned char *out = pixels + ((size_t)y * image->width + x) * 4U;
+                if (bgr) {
+                    out[0] = (unsigned char)(pixel >> 16);
+                    out[1] = (unsigned char)(pixel >> 8);
+                    out[2] = (unsigned char)pixel;
+                } else {
+                    out[0] = component_to_8(pixel, red_mask);
+                    out[1] = component_to_8(pixel, green_mask);
+                    out[2] = component_to_8(pixel, blue_mask);
+                }
+                out[3] = 255;
             }
-            out[3] = 255;
         }
     }
 
@@ -814,7 +1003,11 @@ static bool upload_fake_egl_image_cpu(unsigned int target,
         image->texture_id = (unsigned int)bound_texture;
         register_texture_image(image);
     }
+#ifdef LAB_USE_XSHM
+    error = update_rgba_texture(image, target, bound_texture, pixels);
+#else
     error = upload_rgba_texture(target, image->width, image->height, pixels);
+#endif
     if (error == GL_NO_ERROR) {
         image->last_upload_ms = monotonic_ms();
     }
@@ -823,15 +1016,15 @@ static bool upload_fake_egl_image_cpu(unsigned int target,
         fprintf(stderr,
                 "[tesla-native-apviz-shim] CPU uploaded pixmap=0x%lx "
                 "%dx%d bpp=%d masks=%lx/%lx/%lx used=%lx/%lx/%lx "
-                "texture=%u glError=0x%x\n",
+                "texture=%u glError=0x%x shm=%d\n",
                 image->pixmap, ximage->width, ximage->height,
                 ximage->bits_per_pixel, ximage->red_mask, ximage->green_mask,
                 ximage->blue_mask, red_mask, green_mask, blue_mask,
-                image->texture_id, error);
+                image->texture_id, error, shared);
     }
 
-    free(pixels);
-    cpu.XDestroyImage(ximage);
+    if (!in_place) free(pixels);
+    if (!shared) cpu.XDestroyImage(ximage);
     return error == GL_NO_ERROR;
 }
 
@@ -911,6 +1104,9 @@ static void destroy_fake_egl_image(void *raw_image) {
         return;
     }
     unregister_texture_image(image);
+#ifdef LAB_USE_XSHM
+    release_shared_image(image);
+#endif
     if (image->glx_pixmap != 0 && load_glx_api()) {
         if (image->bound && image->glx_pixmap != 0) {
             glx.glXReleaseTexImageEXT(image->display, image->glx_pixmap,
@@ -1014,6 +1210,8 @@ void glBindTexture(unsigned int target, unsigned int texture) {
         return;
     }
     upload_fake_egl_image_cpu(target, image);
+    upload_ms+=monotonic_ms()-now;
+    ++frame_uploads;
 }
 
 static void tesla_glEGLImageTargetTexture2DOES(unsigned int target,

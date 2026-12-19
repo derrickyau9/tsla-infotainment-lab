@@ -1,5 +1,6 @@
 """Apply the local simulator to private displays and measure host connectivity."""
 import dbus
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from simulation import Simulation, display_values as driving_values, indicator_values
 from vehicle_services import (VehicleServices, REQUEST_FIELDS, CAPABILITIES, DisplayWriter,
                               display_values, equivalent, speed_display_values, replay_location,
-                              MEDIA_NETWORK_SERVICES, media_network_values)
+                              MEDIA_ADAPTER, MEDIA_NETWORK_SERVICES, media_network_values,
+                              MediaResume, sync_media_browser)
 from vehicle_services import BodyRequestRouter, BODY_REQUESTS, decode_service_request
 from display_bus import connect, call_many
 
@@ -24,6 +26,10 @@ bus = connect(os.environ['DBUS_SESSION_BUS_ADDRESS'])
 state = Path(os.environ['TESLA_NATIVE_STATE'])
 title_prefix = os.environ.get('TESLA_NATIVE_TITLE', 'Infotainment Lab | Center')
 services = os.environ.get('TESLA_DV_SERVICES', 'com.tesla.CenterDisplay').split(',')
+# The INFOZ center can take several hundred milliseconds to service a batch
+# while compositing the parking visualization. Keep other displays unchanged.
+display_batch = (partial(call_many, timeout=1.2)
+                 if os.environ.get('TESLA_NATIVE_CAR_TYPE') == 'Cybertruck' else call_many)
 storage = state / 'storage'
 storage.mkdir(parents=True, exist_ok=True)
 snapshot = {'online': False, 'ip': '', 'checked_at': None}
@@ -91,6 +97,8 @@ def typed(value):
         return dbus.Int32(value, variant_level=1)
     if isinstance(value, float):
         return dbus.Double(value, variant_level=1)
+    if isinstance(value, tuple):
+        return dbus.Array(value, signature='s', variant_level=1)
     return dbus.String(value, variant_level=1)
 
 
@@ -133,13 +141,15 @@ if os.environ.get('TESLA_NATIVE_CAR_TYPE') in ('ModelS', 'ModelX'):
     awake |= {'VAPI_driveRailOn': True, 'VAPI_accRailOn': True}
 writers, owners, request_baseline = {}, {}, {}
 media_writers, media_owners, media_network_report = {}, {}, {}
+media_browser = {}
+media_resume = MediaResume()
 controls = Simulation()
 control_report, service_report, service_details, errors = {}, {}, {}, {}
 control_errors = {}
 vehicle_profile_report = {}
 volume_max, distance_units = {}, {}
 config_stamp = None
-next_inventory = next_requests = next_services = next_slow = next_network = next_report = 0
+next_inventory = next_requests = next_services = next_slow = next_network = next_report = next_media = 0
 last_controls = None
 last_gps = None
 last_network_stamp = None
@@ -163,7 +173,7 @@ while True:
                     elif media_owners.get(service) != owner:
                         iface = dbus.Interface(bus.get_object(service, '/LocalDataValue'), 'com.tesla.LocalDataValue')
                         media_writers[service], media_owners[service] = DisplayWriter(iface, typed, batch=call_many), owner
-                        next_network = 0
+                        next_network = next_media = 0
                 except dbus.DBusException as exc:
                     errors[service] = str(exc)
             for service in services:
@@ -182,7 +192,7 @@ while True:
                     if owners.get(service) != owner:
                         iface = dbus.Interface(bus.get_object(service, '/LocalDataValue'), 'com.tesla.LocalDataValue')
                         vehicle_profile_report[service] = apply_vehicle_profile(iface)
-                        writer = DisplayWriter(iface, typed, batch=call_many)
+                        writer = DisplayWriter(iface, typed, batch=display_batch)
                         ok, maximum = writer.read('GUI_audioVolumeMax')
                         volume_max[service] = maximum if ok and isinstance(maximum, (float, int)) and maximum > 0 else 10.333
                         request_baseline[service] = {}
@@ -327,6 +337,26 @@ while True:
                     errors[service] = str(exc)
             next_network = tick + 30
             last_network_stamp = snapshot.get('checked_at')
+        if tick >= next_media:
+            next_media = tick + .5
+            center = writers.get('com.tesla.CenterDisplay')
+            try:
+                if center and media_browser.get('connected') and MEDIA_ADAPTER not in media_writers:
+                    center.apply({'media': {'MUSIC_websocketConnected': False}}, verify_cached=True)
+                media_browser = sync_media_browser(center, media_writers) if center and media_writers else {}
+                if not media_browser.get('connected'):
+                    media_resume = MediaResume()
+                elif os.environ.get('TESLA_NATIVE_CAR_TYPE') == 'Cybertruck':
+                    source = media_resume.poll(center, tick)
+                    if source:
+                        apps = dbus.Interface(bus.get_object('com.tesla.CenterDisplayDbus', '/CenterDisplayDbus'),
+                                              'com.tesla.CenterDisplayDbus')
+                        if not apps.launchAppFromMobile(source, timeout=1.2):
+                            print('Center declined to restore the current media source.', flush=True)
+                errors.pop('media_browser', None)
+            except (dbus.DBusException, OSError, ValueError, TypeError) as exc:
+                media_browser = {}
+                errors['media_browser'] = str(exc)
         if tick >= next_report:
             now = time.time()
             atomic_json('controls-feedback.json', {'requested': current_controls, 'firmware': control_report,
@@ -339,6 +369,7 @@ while True:
                 'firmware': service_report, 'signals': service_details, 'capabilities': CAPABILITIES,
                 'gps_source': 'dashcam' if gps else 'desktop', 'errors': errors, 'updated_at': now,
                 'media_network': media_network_report,
+                'media_browser': media_browser,
                 'vehicle_profile': vehicle_profile_report,
                 'body_requests': body_router.report,
             })

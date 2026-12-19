@@ -55,6 +55,73 @@ def test_single_display_preflight_does_not_require_cluster(tmp_path):
         backend.verify_builds(tmp_path, profile)
 
 
+def test_infoz_profile_requires_matching_center_build(tmp_path, monkeypatch):
+    profile = backend.profile_for('2026.44.25', 'ct')
+    assert profile['single_display'] and profile['experimental']
+    assert profile['center']['vehicle'] == 'Cybertruck'
+    assert profile['center']['target'] == 'INFOZ'
+    assert backend.profile_for('2026.44.24', 'ct') is None
+    executable = tmp_path / 'usr/tesla/UI/bin/QtCar'
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\x00')
+    notes = SimpleNamespace(stdout='Build ID: unrelated')
+    monkeypatch.setattr(backend, 'run', lambda argv: notes)
+    with pytest.raises(ValueError, match='does not match'):
+        backend.verify_builds(tmp_path, profile)
+    notes.stdout = 'Build ID: ' + profile['center_build_id']
+    backend.verify_builds(tmp_path, profile)
+
+
+def test_center_geometry_matches_x11_window():
+    assert supervisor.center_geometry(backend.profile_for('2026.44.25', 'ct')) == (
+        '2560x1440', '0.75', '1920x1080')
+    assert supervisor.center_geometry({'single_display': True}) == ('1920x1200', '1', '1920x1200')
+    assert supervisor.center_geometry({}) == ('1200x1920', '0.6', '720x1152')
+
+
+def test_infoz_theater_opens_from_other_apps_without_navigating_browser(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    center, dbus = Mock(), Mock()
+    dbus.Interface.return_value = center
+    monkeypatch.setitem(sys.modules, 'dbus', dbus)
+    monkeypatch.setattr(backend, 'DATA', tmp_path)
+    monkeypatch.setattr(backend, 'session_config', lambda: {'browser': True, 'center': {'target': 'INFOZ'}})
+    monkeypatch.setattr(backend, 'focus_display', Mock())
+    (tmp_path / 'session').mkdir()
+    (tmp_path / 'session/dbus-address').write_text('private-test-bus')
+    center.launchAppFromMobile.return_value = True
+    assert backend.open_browser('theater')['requested']
+    center.launchAppFromMobile.assert_called_once_with('theater', timeout=5)
+    center.openUrl.assert_not_called()
+    center.startApp.assert_not_called()
+    center.launchAppFromMobile.return_value = False
+    with pytest.raises(RuntimeError, match='declined'):
+        backend.open_browser('theater')
+
+
+@pytest.mark.parametrize('source,state,follow_up', [
+    ('TuneInWeb', 'playing', True), ('TuneInWeb', 'paused', False),
+    ('TuneInWeb', '<invalid>', False), ('13', 'playing', False),
+])
+def test_infoz_pause_follows_up_only_for_a_still_playing_web_source(monkeypatch, tmp_path, source, state, follow_up):
+    from unittest.mock import Mock
+    iface, dbus = Mock(), Mock()
+    dbus.Interface.return_value = iface
+    iface.DataGetValueRequest.side_effect = [(True, source), (True, state)]
+    monkeypatch.setitem(sys.modules, 'dbus', dbus)
+    monkeypatch.setattr(backend, 'DATA', tmp_path)
+    monkeypatch.setattr(backend, 'session_config', lambda: {'browser': True, 'center': {'target': 'INFOZ'}})
+    monkeypatch.setattr(backend, 'time', Mock())
+    (tmp_path / 'session').mkdir()
+    (tmp_path / 'session/dbus-address').write_text('private-test-bus')
+    assert backend.steering_button('pause') == {'action': 'pause', 'status': 'requested'}
+    iface.pauseMedia.assert_called_once_with(timeout=2)
+    if follow_up:
+        iface.togglePause.assert_called_once_with(source, True, 'lab-pause', timeout=1)
+    else:
+        iface.togglePause.assert_not_called()
+
+
 def test_native_service_directory_is_private_and_rejects_symlinks(tmp_path):
     private = tmp_path / 'dvaccess'
     supervisor.prepare_service_sockets(private)

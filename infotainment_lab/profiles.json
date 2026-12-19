@@ -21,6 +21,19 @@
       "cluster_build_id": "b568abe1e320808c6131ae95bcffed7736762aae",
       "validation": "Windows 11 / WSL2 Debian / AMD D3D12",
       "limits": ["Offline map routing and physical vehicle services are not implemented", "Commercial streaming and DRM playback have not been verified", "Side/front camera views are unverified"]
+    },
+    {
+      "id": "ct-infoz-2026.44.25",
+      "version": "2026.44.25",
+      "variant": "ct",
+      "name": "Cybertruck · INFOZ (experimental)",
+      "architecture": "x86_64",
+      "center_build_id": "c5bc86d1d0039b4581d783c5a6c7648ff0edf9fd",
+      "validation": "Windows 11 / WSL2 Debian / NVIDIA D3D12. Verified center startup, shutdown, restart, Chromium navigation and ten simulated touch contacts at 150% scaling.",
+      "limits": ["Single center display only", "Physical multitouch and sustained 60 fps remain unverified", "Spotify and Apple Music sign-in can fail. DRM playback is unverified."],
+      "single_display": true,
+      "experimental": true,
+      "center": {"vehicle": "Cybertruck", "target": "INFOZ", "size": "2560x1440", "scale": 0.75}
     }
   ]
 }
